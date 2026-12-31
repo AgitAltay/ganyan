@@ -96,12 +96,123 @@ def parse_equipment_cell(td: Tag | None) -> str | None:
         txt = sup.get_text(strip=True)
         if not txt:
             continue
+        folded = txt.casefold()
+        if "eküri" in folded or "ekuri" in folded:
+            continue
         m = _EQUIPMENT_CODE_RE.match(txt)
         if m:
             code = m.group(1)
             if code not in codes and len(code) <= 4:
                 codes.append(code)
     return " ".join(codes) if codes else None
+
+
+def _normalize_ekuri_label(raw: str | None) -> str | None:
+    """Extract a canonical eküri group digit or short label like '1', '2', 'A'."""
+    if not raw:
+        return None
+    m_digit = re.search(r"(\d+)", raw)
+    if m_digit:
+        return m_digit.group(1)
+    # Match single uppercase group letter right before 'Eküri' (e.g., 'AEküri' -> 'A')
+    m_letter = re.search(r"\b([A-Z])\s*(?:ek[üu]ri)?\b", raw.strip(), re.IGNORECASE)
+    if m_letter:
+        ch = m_letter.group(1).upper()
+        if ch != "E":
+            return ch
+    return None
+
+
+def extract_ekuri_group(tr: Tag, name_td: Tag | None = None) -> str | None:
+    """Extract TJK eküri group label ('1', '2', ...) from name cell or row badges.
+
+    Inspects:
+      1) `span[class*="ekuri"]` (case-insensitive class match)
+      2) `img[src*="ekuri"]` (case-insensitive src match)
+      3) `<sup>` elements mentioning 'Eküri' / 'ekuri'
+    """
+    scopes = [s for s in (name_td, tr) if s is not None]
+    for scope in scopes:
+        # 1) span[class*="ekuri"] (case-insensitive)
+        for sp in scope.find_all("span"):
+            classes = " ".join(sp.get("class") or [])
+            if "ekuri" not in classes.casefold():
+                continue
+            for candidate in (
+                sp.get_text(" ", strip=True),
+                str(sp.get("data-ekuri") or ""),
+                str(sp.get("title") or ""),
+                classes,
+            ):
+                label = _normalize_ekuri_label(candidate)
+                if label:
+                    return label
+            return "1"
+
+        # 2) img[src*="ekuri"] (case-insensitive)
+        for img in scope.find_all("img"):
+            src = str(img.get("src") or "")
+            if "ekuri" not in src.casefold():
+                continue
+            m_src = re.search(r"ekuri[-_]?(\d+)", src, re.IGNORECASE)
+            if m_src:
+                return m_src.group(1)
+            for candidate in (str(img.get("alt") or ""), str(img.get("title") or "")):
+                label = _normalize_ekuri_label(candidate)
+                if label:
+                    return label
+            return "1"
+
+        # 3) <sup> mentioning Eküri / ekuri
+        for sup in scope.find_all("sup"):
+            txt = sup.get_text(" ", strip=True)
+            title = str(sup.get("title") or "")
+            combined = f"{txt} {title}".strip()
+            if "eküri" not in combined.casefold() and "ekuri" not in combined.casefold():
+                continue
+            for candidate in (txt, title):
+                label = _normalize_ekuri_label(candidate)
+                if label:
+                    return label
+            return "1"
+
+    return None
+
+
+def extract_agf_pair(tr: Tag, prefix: str) -> tuple[float | None, int | None, float | None, int | None]:
+    """Extract primary (agf_pct_1, agf_rank_1) and optional secondary (agf_pct_2, agf_rank_2)
+    for dual 6'lı Ganyan days when a row contains 2 AGFORAN cells (or 2 values in one cell).
+    """
+    cells = tr.select(f"td[class*='{prefix}-AGFORAN']")
+    if not cells:
+        return None, None, None, None
+    if len(cells) >= 2:
+        p1, r1 = extract_agf(cells[0].get_text(" ", strip=True))
+        p2, r2 = extract_agf(cells[1].get_text(" ", strip=True))
+        return p1, r1, p2, r2
+    raw = cells[0].get_text(" ", strip=True)
+    matches = re.findall(r"%(\d+(?:[.,]\d+)?)\s*\((\d+)\)", raw)
+    if len(matches) >= 2:
+        p1 = parse_turkish_amount(matches[0][0])
+        r1 = int(matches[0][1])
+        p2 = parse_turkish_amount(matches[1][0])
+        r2 = int(matches[1][1])
+        return p1, r1, p2, r2
+    p1, r1 = extract_agf(raw)
+    return p1, r1, None, None
+
+
+def extract_margin_str(tr: Tag, *, scratched: bool = False) -> str | None:
+    """Extract beating/winning margin string from `td.gunluk-GunlukYarisSonuclari-Fark`."""
+    if scratched:
+        return None
+    fark_td = tr.select_one(f"td.{_R}-Fark")
+    if fark_td is None:
+        return None
+    cleaned = " ".join(fark_td.get_text(" ", strip=True).split())
+    if not cleaned or cleaned in ("-", "--"):
+        return None
+    return cleaned
 
 
 def extract_at_id(td: Tag | None) -> int | None:
@@ -426,9 +537,11 @@ def parse_city_html(
                 trainer_name = _cell_link_or_text(tr.select_one(f"td.{_R}-AntronorAdi"))
                 owner_name = _cell_link_or_text(tr.select_one(f"td.{_R}-SahipAdi"))
                 gny = parse_turkish_amount(tr.select_one(f"td.{_R}-Gny").get_text(strip=True) if tr.select_one(f"td.{_R}-Gny") else None)
-                agf_pct, agf_rank = extract_agf(tr.select_one(f"td.{_R}-AGFORAN").get_text(strip=True) if tr.select_one(f"td.{_R}-AGFORAN") else "")
+                agf_pct, agf_rank, agf_pct_2, agf_rank_2 = extract_agf_pair(tr, _R)
                 hp = parse_turkish_amount(tr.select_one(f"td.{_R}-Hc").get_text(strip=True) if tr.select_one(f"td.{_R}-Hc") else None)
                 equipment = parse_equipment_cell(name_td)
+                ekuri_group = extract_ekuri_group(tr, name_td)
+                margin_str = extract_margin_str(tr, scratched=scratched)
 
                 entries.append(
                     {
@@ -446,15 +559,19 @@ def parse_city_html(
                         "is_apprentice": is_ap,
                         "trainer_name": trainer_name or None,
                         "owner_name": owner_name or None,
+                        "ekuri_group": ekuri_group,
                         "hp": hp,
                         "equipment": equipment,
                         "agf_pct_1": agf_pct,
                         "agf_rank_1": agf_rank,
+                        "agf_pct_2": agf_pct_2,
+                        "agf_rank_2": agf_rank_2,
                         "closing_ganyan": gny,
                         "plase_payout_tl": plase_map.get(program_no),
                         "finish_position": finish_pos,
                         "finish_time_str": time_txt or None,
                         "finish_time_sec": finish_sec,
+                        "margin_str": margin_str,
                         "scratched": scratched,
                     }
                 )
@@ -492,8 +609,9 @@ def parse_city_html(
                     m_eid = re.match(r"([\d.]+)", raw_eid)
                     eid_str = m_eid.group(1) if m_eid else None
                 gny = parse_turkish_amount(tr.select_one(f"td.{_P}-Gny").get_text(strip=True) if tr.select_one(f"td.{_P}-Gny") else None)
-                agf_pct, agf_rank = extract_agf(tr.select_one(f"td.{_P}-AGFORAN").get_text(strip=True) if tr.select_one(f"td.{_P}-AGFORAN") else "")
+                agf_pct, agf_rank, agf_pct_2, agf_rank_2 = extract_agf_pair(tr, _P)
                 equipment = parse_equipment_cell(name_td)
+                ekuri_group = extract_ekuri_group(tr, name_td)
                 scratched = is_non_runner(name_td.get_text(" ", strip=True)) or is_non_runner(jockey_name)
 
                 entries.append(
@@ -512,6 +630,7 @@ def parse_city_html(
                         "is_apprentice": is_ap,
                         "trainer_name": trainer_name or None,
                         "owner_name": owner_name or None,
+                        "ekuri_group": ekuri_group,
                         "hp": hp,
                         "kgs": kgs,
                         "s20": s20,
@@ -521,6 +640,8 @@ def parse_city_html(
                         "equipment": equipment,
                         "agf_pct_1": agf_pct,
                         "agf_rank_1": agf_rank,
+                        "agf_pct_2": agf_pct_2,
+                        "agf_rank_2": agf_rank_2,
                         "probable_odds": gny,
                         "scratched": scratched,
                     }

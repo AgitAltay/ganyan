@@ -206,3 +206,161 @@ export interface CouponRecord {
   lock_phase?: string;
   updated_at?: string | null;
 }
+
+export interface CouponTierAuditStats {
+  count: number;
+  hits: number;
+  partial_hits: number;
+  hit_rate_pct: number;
+  total_staked_tl: number;
+  total_payout_tl: number;
+  net_pnl_tl: number;
+  roi_pct: number;
+  leg_distribution: {
+    '6/6': number;
+    '5/6': number;
+    '4/6': number;
+    '<=3/6': number;
+  };
+}
+
+export interface DominanceViolationItem {
+  race_date: string;
+  track_id: number;
+  track_name: string;
+  altili_no: number;
+  model_version: string;
+  violation_types: string[];
+  violation_type: string;
+  ekonomik_status: string | null;
+  dengeli_status: string | null;
+  genis_status: string | null;
+  ekonomik_legs_won: number | null;
+  dengeli_legs_won: number | null;
+  genis_legs_won: number | null;
+  details_tr: string;
+}
+
+export interface NearMiss5of6Item {
+  coupon_id: number;
+  race_date: string;
+  track_id: number;
+  track_name: string;
+  altili_no: number;
+  tier: string;
+  model_version: string;
+  total_combinations: number;
+  unit_cost_tl: number;
+  total_cost_tl: number;
+  missed_leg: number;
+  race_id: number;
+  race_number: number;
+  breed: string;
+  distance_m: number;
+  surface: string;
+  leg_strategy: string;
+  selected_count: number;
+  selected_program_nos: number[];
+  winner_program_no: number | null;
+  winner_horse_name: string | null;
+  winner_model_rank: number | null;
+  winner_agf_rank: number | null;
+  winner_p_combined: number | null;
+  winner_edge_pct: number | null;
+  winner_running_style: string | null;
+  winner_closing_ganyan: number | null;
+  extra_horses_needed: number | null;
+  counterfactual_extra_combinations: number | null;
+  counterfactual_extra_cost_tl: number | null;
+  counterfactual_total_cost_tl: number | null;
+  official_6li_payout_tl: number | null;
+  counterfactual_net_pnl_tl: number | null;
+}
+
+export interface CouponAuditResponse {
+  meta: {
+    generated_at: string;
+    db_path: string;
+    date_from: string | null;
+    date_to: string | null;
+    tier_filter: string[] | null;
+    total_settled_coupons: number;
+    total_settled_6li_cards: number;
+  };
+  tier_summary: Record<string, CouponTierAuditStats>;
+  dominance_violations: {
+    count: number;
+    subset_violation_cards: number;
+    items: DominanceViolationItem[];
+  };
+  miss_diagnostics: {
+    total_6li_legs: number;
+    total_missed_legs: number;
+    by_strategy: Record<
+      string,
+      {
+        total_legs: number;
+        missed_legs: number;
+        miss_rate_pct: number;
+        share_of_misses_pct: number;
+      }
+    >;
+    by_model_rank: Record<string, { count: number; pct: number }>;
+    by_agf_rank: Record<string, { count: number; pct: number }>;
+    by_running_style: Record<string, { count: number; pct: number }>;
+    by_edge_bucket: Record<string, { count: number; pct: number }>;
+  };
+  near_miss_5of6: NearMiss5of6Item[];
+  recommendations_tr: string[];
+}
+
+export interface WinningFactorItem {
+  factor_key: string;
+  label_tr: string;
+  sample_size: number;
+  wins: number;
+  observed_rate: number;
+  expected_rate: number;
+  effect_delta: number;
+  z_score: number;
+  p_value: number;
+  q_value: number;
+  roi_pct: number | null;
+  significant_fdr: boolean;
+  scope_track?: string | null;
+  scope_surface?: string;
+  scope_breed?: string;
+  rule_key?: string;
+}
+
+export interface GroupFactorSummary {
+  races: number;
+  starts: number;
+  agf1_starts: number;
+  agf1_wins: number;
+  agf1_win_pct: number;
+  surprise_wins: number;
+  surprise_pct: number;
+  inside_starts: number;
+  inside_wins: number;
+  inside_win_pct: number;
+  outside_starts: number;
+  outside_wins: number;
+  outside_win_pct: number;
+  avg_win_ganyan: number | null;
+}
+
+export interface WinningFactorsResponse {
+  generated_at: string;
+  total_races: number;
+  total_starters: number;
+  predicted_starters: number;
+  fdr_threshold: number;
+  overall_factors: WinningFactorItem[];
+  breed_comparison: Record<string, GroupFactorSummary>;
+  surface_breakdown: Record<string, GroupFactorSummary>;
+  breed_surface_factors: WinningFactorItem[];
+  track_surface_factors: WinningFactorItem[];
+  hippodrome_profiles: Record<string, GroupFactorSummary>;
+  study_md_path?: string;
+}

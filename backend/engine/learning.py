@@ -12,6 +12,7 @@ import numpy as np
 
 from backend.config import (
     DB_PATH,
+    DOMESTIC_TRACKS,
     MAX_LEARNED_RULE_LOG_ODDS_ADJ,
     MEMORY_DIR,
     MIN_RULE_EFFECT_DELTA,
@@ -21,6 +22,590 @@ from backend.db.repository import utcnow_iso
 from backend.db.schema import db_session
 from backend.engine.coupons import compute_shannon_entropy
 from backend.engine.models import train_breed_model
+
+MAX_RULE_FDR_Q = 0.10
+_WET_TRACK_KEYWORDS = ("ağır", "agir", "yumuşak", "yumusak", "ıslak", "islak", "sulu", "nemli")
+
+
+def _slug_key(text: str) -> str:
+    """Lowercase Turkish/ASCII identifier without leaving combining dot U+0307 from 'İ'."""
+    return text.lower().replace("\u0307", "")
+
+
+def _is_wet_track(track_condition: str | None) -> bool:
+    cond = (track_condition or "Normal").casefold()
+    return any(k in cond for k in _WET_TRACK_KEYWORDS)
+
+
+def _has_kg_or_db(equipment: str | None) -> bool:
+    if not equipment:
+        return False
+    tokens = set(str(equipment).upper().split())
+    return bool(tokens & {"KG", "DB"})
+
+
+WINNING_FACTOR_SPECS: list[tuple[str, str, Any]] = [
+    (
+        "inside_gate_sprint",
+        "1500m ve altı koşularda iç kulvar (1-3) avantajı/sapması",
+        lambda r: int(r["distance_m"]) <= 1500 and r.get("start_gate") is not None and 1 <= int(r["start_gate"]) <= 3,
+    ),
+    (
+        "outside_gate_sprint",
+        "1500m ve altı koşularda dış kulvar (9+) dezavantajı/sapması",
+        lambda r: int(r["distance_m"]) <= 1500 and r.get("start_gate") is not None and int(r["start_gate"]) >= 9,
+    ),
+    (
+        "lone_speed_kacak",
+        "Kaçak (önde giden) koşu stilinin gerçekleşen vs beklenen kazanma farkı",
+        lambda r: r.get("running_style") == "KACAK",
+    ),
+    (
+        "wet_track_pedigree",
+        "Ağır/ıslak/nemli pistte güçlü pedigri (pedigree_score >= 60) avantajı",
+        lambda r: _is_wet_track(r.get("track_condition"))
+        and r.get("pedigree_score") is not None
+        and float(r["pedigree_score"]) >= 60.0,
+    ),
+    (
+        "class_drop_edge",
+        "Yüksek form ve idman ivmesi (form_workout_score >= 68) etkisi",
+        lambda r: r.get("form_workout_score") is not None and float(r["form_workout_score"]) >= 68.0,
+    ),
+    (
+        "fresh_14_28d",
+        "İdeal dinlenme aralığı (14-28 gün KGS) tazelik avantajı",
+        lambda r: r.get("kgs") is not None and 14 <= int(r["kgs"]) <= 28,
+    ),
+    (
+        "layoff_60d_penalty",
+        "Uzun ara (KGS >= 60 gün) sonrası kondisyon sapması",
+        lambda r: r.get("kgs") is not None and int(r["kgs"]) >= 60,
+    ),
+    (
+        "equip_change_lift",
+        "Kapalı gözlük (KG) veya dil bağı (DB) donanım etkisi",
+        lambda r: _has_kg_or_db(r.get("equipment")),
+    ),
+    (
+        "heavy_weight_arap",
+        "Arap atlarında yüksek sıklet (>= 59.5 kg) etkisi",
+        lambda r: r.get("breed") == "ARAP" and r.get("weight_kg") is not None and float(r["weight_kg"]) >= 59.5,
+    ),
+    (
+        "false_agf_favorite",
+        "Sahte AGF #1 favorisi (edge_pct <= -18%) kırılma sinyali",
+        lambda r: r.get("agf_rank_1") == 1
+        and r.get("edge_pct") is not None
+        and float(r["edge_pct"]) <= -18.0,
+    ),
+]
+
+FACTOR_LABEL_MAP: dict[str, str] = {key: label for key, label, _ in WINNING_FACTOR_SPECS}
+
+
+def _benjamini_hochberg(p_values: list[float]) -> list[float]:
+    """Compute Benjamini-Hochberg FDR-adjusted q-values (step-up monotonic)."""
+    m = len(p_values)
+    if m == 0:
+        return []
+    indexed = sorted(enumerate(p_values), key=lambda x: x[1])
+    q_sorted = [0.0] * m
+    running_min = 1.0
+    for rev_idx in range(m - 1, -1, -1):
+        rank = rev_idx + 1
+        _, p_val = indexed[rev_idx]
+        raw_q = (float(p_val) * m) / rank
+        running_min = min(running_min, raw_q)
+        q_sorted[rev_idx] = min(1.0, max(0.0, running_min))
+    q_out = [1.0] * m
+    for pos, (orig_idx, _) in enumerate(indexed):
+        q_out[orig_idx] = q_sorted[pos]
+    return q_out
+
+
+def _compute_bucket_stats(records: list[tuple[float, float, float | None]]) -> dict[str, Any]:
+    """Compute exact n, observed/expected rates, Poisson-binomial z-score, two-sided p-value, and flat-bet ROI%."""
+    n = len(records)
+    if n == 0:
+        return {
+            "sample_size": 0,
+            "wins": 0,
+            "observed_rate": 0.0,
+            "expected_rate": 0.0,
+            "effect_delta": 0.0,
+            "z_score": 0.0,
+            "p_value": 1.0,
+            "q_value": 1.0,
+            "roi_pct": None,
+            "significant_fdr": False,
+        }
+
+    wins = sum(r[0] for r in records)
+    exp_sum = sum(r[1] for r in records)
+    obs = wins / n
+    exp = exp_sum / n
+    delta = obs - exp
+    var_sum = 0.0
+    for _, p_exp, _ in records:
+        p_clamped = max(1e-6, min(1.0 - 1e-6, float(p_exp)))
+        var_sum += p_clamped * (1.0 - p_clamped)
+    z = (wins - exp_sum) / math.sqrt(var_sum) if var_sum > 1e-12 else 0.0
+    p_val = float(math.erfc(abs(z) / math.sqrt(2.0)))
+
+    roi_staked = 0.0
+    roi_return = 0.0
+    for w, _, odds in records:
+        if w >= 0.5:
+            if odds is not None and odds > 0:
+                roi_staked += 1.0
+                roi_return += float(odds)
+        else:
+            roi_staked += 1.0
+    roi_pct = round(((roi_return - roi_staked) / roi_staked) * 100.0, 2) if roi_staked > 0 else None
+
+    return {
+        "sample_size": n,
+        "wins": int(round(wins)),
+        "observed_rate": round(obs, 6),
+        "expected_rate": round(exp, 6),
+        "effect_delta": round(delta, 6),
+        "z_score": round(z, 4),
+        "p_value": p_val,
+        "q_value": 1.0,
+        "roi_pct": roi_pct,
+        "significant_fdr": False,
+    }
+
+
+def _attach_fdr_q_values(
+    items: list[dict[str, Any]],
+    *,
+    min_sample_size: int = 1,
+) -> list[dict[str, Any]]:
+    """Apply Benjamini-Hochberg FDR across all items meeting `min_sample_size`."""
+    elig_indices = [i for i, item in enumerate(items) if int(item["sample_size"]) >= min_sample_size]
+    if elig_indices:
+        p_vals = [float(items[i]["p_value"]) for i in elig_indices]
+        q_vals = _benjamini_hochberg(p_vals)
+        for idx, qv in zip(elig_indices, q_vals):
+            items[idx]["q_value"] = qv
+    for item in items:
+        if int(item["sample_size"]) < min_sample_size:
+            item["q_value"] = 1.0
+        item["significant_fdr"] = bool(
+            int(item["sample_size"]) >= MIN_RULE_SAMPLE_SIZE
+            and abs(float(item["effect_delta"])) >= MIN_RULE_EFFECT_DELTA
+            and float(item["q_value"]) <= MAX_RULE_FDR_Q
+        )
+    return items
+
+
+def _load_completed_starters(conn: Any) -> list[dict[str, Any]]:
+    """Load all active completed historical starters with latest prediction and race-normalized expected win prob."""
+    sql = """
+    SELECT
+        r.id AS race_id,
+        r.race_date,
+        t.name AS track_name,
+        r.surface,
+        r.breed,
+        r.distance_m,
+        r.track_condition,
+        re.id AS entry_id,
+        re.program_no,
+        re.start_gate,
+        re.weight_kg,
+        re.kgs,
+        re.equipment,
+        re.agf_pct_1,
+        re.agf_rank_1,
+        re.closing_ganyan,
+        re.probable_odds,
+        re.finish_position,
+        p.p_pure,
+        p.p_agf,
+        p.p_combined,
+        p.edge_pct,
+        p.running_style,
+        p.pedigree_score,
+        p.form_workout_score
+    FROM race_entries re
+    JOIN races r ON r.id = re.race_id
+    JOIN tracks t ON t.id = r.track_id
+    LEFT JOIN predictions p ON p.race_entry_id = re.id AND p.id = (
+        SELECT p2.id FROM predictions p2
+        WHERE p2.race_entry_id = re.id
+        ORDER BY p2.created_at DESC, p2.id DESC
+        LIMIT 1
+    )
+    WHERE r.status = 'completed'
+      AND re.scratched = 0
+      AND re.finish_position IS NOT NULL
+    ORDER BY r.race_date ASC, r.id ASC, re.program_no ASC
+    """
+    raw_rows = [dict(r) for r in conn.execute(sql).fetchall()]
+    if not raw_rows:
+        return []
+
+    by_race: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for row in raw_rows:
+        by_race[int(row["race_id"])].append(row)
+
+    enriched: list[dict[str, Any]] = []
+    for race_rows in by_race.values():
+        field_size = len(race_rows)
+        if field_size < 2:
+            continue
+        p_comb_vals = [float(r["p_combined"]) for r in race_rows if r.get("p_combined") is not None and float(r["p_combined"]) > 0]
+        agf_vals = [float(r["agf_pct_1"]) for r in race_rows if r.get("agf_pct_1") is not None and float(r["agf_pct_1"]) > 0]
+        use_model = len(p_comb_vals) == field_size and sum(p_comb_vals) > 0
+        use_agf = (not use_model) and len(agf_vals) == field_size and sum(agf_vals) > 0
+        p_comb_sum = sum(p_comb_vals) if use_model else 0.0
+        agf_sum = sum(agf_vals) if use_agf else 0.0
+
+        for r in race_rows:
+            if use_model:
+                p_exp = float(r["p_combined"]) / p_comb_sum
+            elif use_agf:
+                p_exp = float(r["agf_pct_1"]) / agf_sum
+            else:
+                p_exp = 1.0 / field_size
+            odds = None
+            if r.get("closing_ganyan") is not None and float(r["closing_ganyan"]) > 0:
+                odds = float(r["closing_ganyan"])
+            elif r.get("probable_odds") is not None and float(r["probable_odds"]) > 0:
+                odds = float(r["probable_odds"])
+            r["expected_prob"] = p_exp
+            r["win_odds"] = odds
+            r["is_win"] = 1.0 if int(r["finish_position"]) == 1 else 0.0
+            r["has_prediction"] = bool(r.get("p_combined") is not None and float(r["p_combined"]) > 0)
+            enriched.append(r)
+
+    return enriched
+
+
+def _summarize_group_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute race/starter summary stats: AGF#1 win%, surprise%, inside/outside gate win%, avg win ganyan."""
+    race_ids: set[int] = set()
+    agf1_races: set[int] = set()
+    agf1_wins = 0
+    surprise_wins = 0
+    win_ganyans: list[float] = []
+    inside_starts = 0
+    inside_wins = 0
+    outside_starts = 0
+    outside_wins = 0
+
+    for r in rows:
+        rid = int(r["race_id"])
+        race_ids.add(rid)
+        win = int(r["is_win"] >= 0.5)
+        dist = int(r["distance_m"])
+        gate = int(r["start_gate"]) if r.get("start_gate") is not None else None
+
+        if r.get("agf_rank_1") == 1:
+            agf1_races.add(rid)
+            if win:
+                agf1_wins += 1
+        if win:
+            if r.get("agf_rank_1") is not None:
+                if int(r["agf_rank_1"]) >= 4:
+                    surprise_wins += 1
+            elif r.get("win_odds") is not None and float(r["win_odds"]) >= 10.0:
+                surprise_wins += 1
+            if r.get("win_odds") is not None:
+                win_ganyans.append(float(r["win_odds"]))
+        if dist <= 1500 and gate is not None:
+            if 1 <= gate <= 3:
+                inside_starts += 1
+                inside_wins += win
+            elif gate >= 9:
+                outside_starts += 1
+                outside_wins += win
+
+    n_races = len(race_ids)
+    n_agf1 = len(agf1_races)
+    return {
+        "races": n_races,
+        "starts": len(rows),
+        "agf1_starts": n_agf1,
+        "agf1_wins": agf1_wins,
+        "agf1_win_pct": round(100.0 * agf1_wins / n_agf1, 2) if n_agf1 else 0.0,
+        "surprise_wins": surprise_wins,
+        "surprise_pct": round(100.0 * surprise_wins / n_races, 2) if n_races else 0.0,
+        "inside_starts": inside_starts,
+        "inside_wins": inside_wins,
+        "inside_win_pct": round(100.0 * inside_wins / inside_starts, 2) if inside_starts else 0.0,
+        "outside_starts": outside_starts,
+        "outside_wins": outside_wins,
+        "outside_win_pct": round(100.0 * outside_wins / outside_starts, 2) if outside_starts else 0.0,
+        "avg_win_ganyan": round(float(np.mean(win_ganyans)), 2) if win_ganyans else None,
+    }
+
+
+def _fmt_pct(rate: float) -> str:
+    return f"%{rate * 100.0:.1f}"
+
+
+def _fmt_q(q_val: float) -> str:
+    if q_val < 0.0001:
+        return f"{q_val:.2e}"
+    return f"{q_val:.4f}"
+
+
+def _fmt_roi(roi_pct: float | None) -> str:
+    if roi_pct is None:
+        return "-"
+    return f"{roi_pct:+.1f}%"
+
+
+def _write_winning_factors_study_md(study: dict[str, Any], out_path: Path) -> Path:
+    """Render `winning_factors_study.md` with breed comparison, surface breakdown, and 10-factor FDR table."""
+    now = study["generated_at"]
+    lines = [
+        "# Geçmiş Yarışlarda Kazanan Atların Matematiksel ve İstatistiksel Faktör Analizi",
+        "",
+        (
+            f"> Son Güncelleme: `{now}` | Tamamlanan Koşu: **{study['total_races']}** | "
+            f"Aktif Start: **{study['total_starters']}** | Modellenmiş Start: **{study['predicted_starters']}**"
+        ),
+        (
+            f"> Çoklu Test ve Aşırı Uyum Koruması: Poisson-Binomial z-testi + **Benjamini-Hochberg FDR** "
+            f"(Aktif kural eşiği: `n >= {MIN_RULE_SAMPLE_SIZE}`, `|Δ| >= %{MIN_RULE_EFFECT_DELTA*100:.0f}`, `q <= {MAX_RULE_FDR_Q:.2f}`)."
+        ),
+        "",
+        "## 1. Irk Karşılaştırması (`INGILIZ` vs `ARAP`)",
+        "",
+        "| Irk | Koşu | Start | AGF #1 Kazanma % | Sürpriz % (AGF 4+) | İç Kulvar (<=1500m) % | Dış Kulvar (<=1500m) % | Ort. Kazanan Ganyan |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for breed in ("INGILIZ", "ARAP"):
+        bm = study["breed_comparison"].get(breed, {})
+        gny_str = f"{bm['avg_win_ganyan']:.2f}" if bm.get("avg_win_ganyan") is not None else "-"
+        lines.append(
+            f"| {breed} | {bm.get('races', 0)} | {bm.get('starts', 0)} | "
+            f"%{bm.get('agf1_win_pct', 0.0):.1f} | %{bm.get('surprise_pct', 0.0):.1f} | "
+            f"%{bm.get('inside_win_pct', 0.0):.1f} (n={bm.get('inside_starts', 0)}) | "
+            f"%{bm.get('outside_win_pct', 0.0):.1f} (n={bm.get('outside_starts', 0)}) | {gny_str} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 2. Pist Bazlı Dağılım (`Kum` / `Çim` / `Sentetik`)",
+            "",
+            "| Pist | Koşu | Start | AGF #1 Kazanma % | Sürpriz % (AGF 4+) | İç Kulvar (<=1500m) % | Dış Kulvar (<=1500m) % | Ort. Kazanan Ganyan |",
+            "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ]
+    )
+    surface_order = ["Kum", "Çim", "Sentetik"] + [
+        s for s in sorted(study["surface_breakdown"].keys()) if s not in ("Kum", "Çim", "Sentetik")
+    ]
+    for surf in surface_order:
+        if surf not in study["surface_breakdown"]:
+            continue
+        sm = study["surface_breakdown"][surf]
+        gny_str = f"{sm['avg_win_ganyan']:.2f}" if sm.get("avg_win_ganyan") is not None else "-"
+        lines.append(
+            f"| {surf} | {sm.get('races', 0)} | {sm.get('starts', 0)} | "
+            f"%{sm.get('agf1_win_pct', 0.0):.1f} | %{sm.get('surprise_pct', 0.0):.1f} | "
+            f"%{sm.get('inside_win_pct', 0.0):.1f} (n={sm.get('inside_starts', 0)}) | "
+            f"%{sm.get('outside_win_pct', 0.0):.1f} (n={sm.get('outside_starts', 0)}) | {gny_str} |"
+        )
+
+    lines.extend(
+        [
+            "",
+            "## 3. 10 Kantitatif Faktör İstatistiksel Analiz Tablosu (Genel + BH FDR)",
+            "",
+            "| Faktör | Açıklama | n | Gerçekleşen % | Beklenen % | Fark (Δ) | z-Skoru | p-Değeri | FDR q-Değeri | Düz Bahis ROI % | Durum |",
+            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+        ]
+    )
+    for f in study["overall_factors"]:
+        status = "FDR ONAYLI" if f["significant_fdr"] else ("Yetersiz n" if f["sample_size"] < MIN_RULE_SAMPLE_SIZE else "Eşik Altı")
+        lines.append(
+            f"| `{f['factor_key']}` | {f['label_tr']} | {f['sample_size']} | "
+            f"{_fmt_pct(f['observed_rate'])} | {_fmt_pct(f['expected_rate'])} | "
+            f"{f['effect_delta']*100.0:+.1f}p | {f['z_score']:+.2f} | "
+            f"{_fmt_q(f['p_value'])} | {_fmt_q(f['q_value'])} | {_fmt_roi(f['roi_pct'])} | {status} |"
+        )
+
+    # Highlight strongest breed x surface and track x surface findings
+    sig_bs = [x for x in study["breed_surface_factors"] if x["significant_fdr"]]
+    sig_ts = [x for x in study["track_surface_factors"] if x["significant_fdr"]]
+    lines.extend(["", "## 4. Irk × Pist ve Hipodrom × Pist Bazlı Öne Çıkan FDR Bulguları", ""])
+    if sig_bs or sig_ts:
+        for item in sorted(sig_bs + sig_ts, key=lambda x: (x["q_value"], -abs(x["effect_delta"])))[:20]:
+            scope = (
+                f"{item['scope_track']} {item['scope_surface']} ({item['scope_breed']})"
+                if item.get("scope_track")
+                else f"GENEL {item['scope_surface']} ({item['scope_breed']})"
+            )
+            lines.append(
+                f"- **`{item['factor_key']}` · {scope}**: n={item['sample_size']}, "
+                f"Gerçekleşen {_fmt_pct(item['observed_rate'])} vs Beklenen {_fmt_pct(item['expected_rate'])} "
+                f"(Δ={item['effect_delta']*100.0:+.1f}p, z={item['z_score']:+.2f}, q={_fmt_q(item['q_value'])}, "
+                f"ROI={_fmt_roi(item['roi_pct'])})."
+            )
+    else:
+        lines.append(
+            f"- Mevcut veri setinde `n >= {MIN_RULE_SAMPLE_SIZE}`, `|Δ| >= %{MIN_RULE_EFFECT_DELTA*100:.0f}` ve "
+            f"`FDR q <= {MAX_RULE_FDR_Q:.2f}` üçlü eşiğini aşan alt-kırılım sapması bulunmamaktadır."
+        )
+
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+def _write_hippodrome_profiles_md(
+    profiles: dict[str, dict[str, Any]],
+    now: str,
+    out_path: Path,
+) -> Path:
+    """Render expanded 10-track `hippodrome_profiles.md`."""
+    prof_lines = [
+        "# Hipodrom İstatistiksel Profilleri (`hippodrome_profiles.md`)",
+        "",
+        f"> Son Güncelleme: `{now}` | Sadece 10 TJK Yurt İçi Hipodromu",
+        "",
+        "| Hipodrom | Koşu | Start | AGF #1 Kazanma % | Sürpriz % (AGF 4+) | İç Kulvar (<=1500m, 1-3) Kazanma % | Dış Kulvar (<=1500m, 9+) Kazanma % | Ort. Kazanan Ganyan |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for trk in sorted(profiles.keys()):
+        tp = profiles[trk]
+        gny_str = f"{tp['avg_win_ganyan']:.2f}" if tp.get("avg_win_ganyan") is not None else "-"
+        prof_lines.append(
+            f"| {trk} | {tp['races']} | {tp['starts']} | "
+            f"%{tp['agf1_win_pct']:.1f} (n={tp['agf1_starts']}) | %{tp['surprise_pct']:.1f} | "
+            f"%{tp['inside_win_pct']:.1f} (n={tp['inside_starts']}) | "
+            f"%{tp['outside_win_pct']:.1f} (n={tp['outside_starts']}) | {gny_str} |"
+        )
+    out_path.write_text("\n".join(prof_lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+def mine_winning_horse_factors(
+    *,
+    db_path: Path | str | None = None,
+    memory_dir: Path | str | None = None,
+    write_markdown: bool = True,
+) -> dict[str, Any]:
+    """Analyze WHY winning horses won across all completed historical races across 10 quantitative dimensions.
+
+    Computes exact n, observed_rate, expected_rate, effect_delta, z_score, two-sided p_value,
+    Benjamini-Hochberg FDR q_value, and flat-bet win ROI% overall, by (breed, surface), and by (track, surface, breed).
+    """
+    target_db = Path(db_path) if db_path is not None else DB_PATH
+    mem_dir = Path(memory_dir) if memory_dir is not None else MEMORY_DIR
+    mem_dir.mkdir(parents=True, exist_ok=True)
+    now = utcnow_iso()
+
+    with db_session(target_db) as conn:
+        rows = _load_completed_starters(conn)
+
+    total_races = len({int(r["race_id"]) for r in rows})
+    total_starters = len(rows)
+    predicted_starters = sum(1 for r in rows if r["has_prediction"])
+
+    # 1. Overall 10 factors + Breed×Surface + Track×Surface×Breed buckets
+    overall_buckets: dict[str, list[tuple[float, float, float | None]]] = {k: [] for k, _, _ in WINNING_FACTOR_SPECS}
+    bs_buckets: dict[tuple[str, str, str], list[tuple[float, float, float | None]]] = defaultdict(list)
+    tsb_buckets: dict[tuple[str, str, str, str], list[tuple[float, float, float | None]]] = defaultdict(list)
+
+    by_breed: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_surface: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    by_track: dict[str, list[dict[str, Any]]] = {info["name"]: [] for info in DOMESTIC_TRACKS.values()}
+
+    for r in rows:
+        trk = str(r["track_name"])
+        surf = str(r["surface"])
+        brd = str(r["breed"])
+        rec = (float(r["is_win"]), float(r["expected_prob"]), r["win_odds"])
+
+        by_breed[brd].append(r)
+        by_surface[surf].append(r)
+        by_track.setdefault(trk, []).append(r)
+
+        for factor_key, _, predicate in WINNING_FACTOR_SPECS:
+            if predicate(r):
+                overall_buckets[factor_key].append(rec)
+                bs_buckets[(brd, surf, factor_key)].append(rec)
+                tsb_buckets[(trk, surf, brd, factor_key)].append(rec)
+
+    overall_factors: list[dict[str, Any]] = []
+    for factor_key, label_tr, _ in WINNING_FACTOR_SPECS:
+        st = _compute_bucket_stats(overall_buckets[factor_key])
+        st["factor_key"] = factor_key
+        st["label_tr"] = label_tr
+        overall_factors.append(st)
+    _attach_fdr_q_values(overall_factors, min_sample_size=1)
+
+    breed_surface_factors: list[dict[str, Any]] = []
+    for (brd, surf, factor_key), recs in sorted(bs_buckets.items()):
+        st = _compute_bucket_stats(recs)
+        st.update(
+            {
+                "scope_track": None,
+                "scope_surface": surf,
+                "scope_breed": brd,
+                "factor_key": factor_key,
+                "label_tr": FACTOR_LABEL_MAP[factor_key],
+                "rule_key": f"all_{_slug_key(surf)}_{_slug_key(brd)}_{factor_key}",
+            }
+        )
+        breed_surface_factors.append(st)
+    _attach_fdr_q_values(breed_surface_factors, min_sample_size=MIN_RULE_SAMPLE_SIZE)
+
+    track_surface_factors: list[dict[str, Any]] = []
+    for (trk, surf, brd, factor_key), recs in sorted(tsb_buckets.items()):
+        st = _compute_bucket_stats(recs)
+        st.update(
+            {
+                "scope_track": trk,
+                "scope_surface": surf,
+                "scope_breed": brd,
+                "factor_key": factor_key,
+                "label_tr": FACTOR_LABEL_MAP[factor_key],
+                "rule_key": f"{_slug_key(trk)}_{_slug_key(surf)}_{_slug_key(brd)}_{factor_key}",
+            }
+        )
+        track_surface_factors.append(st)
+    _attach_fdr_q_values(track_surface_factors, min_sample_size=MIN_RULE_SAMPLE_SIZE)
+
+    breed_comparison = {
+        breed: _summarize_group_metrics(by_breed.get(breed, []))
+        for breed in ("INGILIZ", "ARAP")
+    }
+    surface_breakdown = {
+        surf: _summarize_group_metrics(s_rows)
+        for surf, s_rows in sorted(by_surface.items())
+    }
+    hippodrome_profiles = {
+        trk: _summarize_group_metrics(t_rows)
+        for trk, t_rows in sorted(by_track.items())
+    }
+
+    study: dict[str, Any] = {
+        "generated_at": now,
+        "total_races": total_races,
+        "total_starters": total_starters,
+        "predicted_starters": predicted_starters,
+        "fdr_threshold": MAX_RULE_FDR_Q,
+        "overall_factors": overall_factors,
+        "breed_comparison": breed_comparison,
+        "surface_breakdown": surface_breakdown,
+        "breed_surface_factors": breed_surface_factors,
+        "track_surface_factors": track_surface_factors,
+        "hippodrome_profiles": hippodrome_profiles,
+    }
+
+    study_md_path = mem_dir / "winning_factors_study.md"
+    if write_markdown:
+        _write_winning_factors_study_md(study, study_md_path)
+    study["study_md_path"] = str(study_md_path)
+    return study
 
 
 def _resolve_effective_leg_nos(
@@ -439,85 +1024,57 @@ def discover_and_sync_learned_rules(
     db_path: Path | str | None = None,
     memory_dir: Path | str | None = None,
 ) -> dict[str, Any]:
-    """Scan full settled prediction history for statistically valid patterns (n >= 30) and sync Markdown memory."""
+    """Scan completed race history across 10 quantitative factors with BH-FDR control and sync 3 Markdown memory files."""
     target_db = Path(db_path) if db_path is not None else DB_PATH
     mem_dir = Path(memory_dir) if memory_dir is not None else MEMORY_DIR
     mem_dir.mkdir(parents=True, exist_ok=True)
-    now = utcnow_iso()
 
-    sql = """
-    SELECT
-        t.name AS track_name,
-        r.surface,
-        r.breed,
-        r.distance_m,
-        re.start_gate,
-        re.finish_position,
-        p.p_combined,
-        p.running_style
-    FROM predictions p
-    JOIN race_entries re ON re.id = p.race_entry_id
-    JOIN races r ON r.id = re.race_id
-    JOIN tracks t ON t.id = r.track_id
-    WHERE r.status = 'completed'
-      AND re.scratched = 0
-      AND re.finish_position IS NOT NULL
-      AND p.p_combined > 0
-    """
+    study = mine_winning_horse_factors(db_path=target_db, memory_dir=mem_dir, write_markdown=True)
+    now = study["generated_at"]
+
+    # Joint Benjamini-Hochberg FDR across all candidate rule buckets (both overall breed×surface and track×surface×breed)
+    candidates: list[dict[str, Any]] = [dict(x) for x in study["breed_surface_factors"]] + [
+        dict(x) for x in study["track_surface_factors"]
+    ]
+    _attach_fdr_q_values(candidates, min_sample_size=MIN_RULE_SAMPLE_SIZE)
+
+    active_rules_count = 0
+    evaluated_rules: list[dict[str, Any]] = []
+
     with db_session(target_db) as conn:
-        rows = [dict(r) for r in conn.execute(sql).fetchall()]
+        for item in candidates:
+            n = int(item["sample_size"])
+            obs = float(item["observed_rate"])
+            exp = float(item["expected_rate"])
+            delta = float(item["effect_delta"])
+            z = float(item["z_score"])
+            p_val = float(item["p_value"])
+            q_val = float(item["q_value"])
+            roi_pct = item.get("roi_pct")
+            trk = item["scope_track"]
+            surf = item["scope_surface"]
+            brd = item["scope_breed"]
+            tag = item["factor_key"]
+            rule_key = item["rule_key"]
 
-        # Group residual buckets (track, surface, breed, pattern_tag)
-        buckets: dict[tuple[str, str, str, str], list[tuple[float, float]]] = defaultdict(list)
-        track_profiles: dict[str, dict[str, Any]] = defaultdict(
-            lambda: {"starts": 0, "wins": 0, "inside_starts": 0, "inside_wins": 0, "outside_starts": 0, "outside_wins": 0}
-        )
-
-        for r in rows:
-            win = 1.0 if int(r["finish_position"]) == 1 else 0.0
-            p = float(r["p_combined"])
-            trk = r["track_name"]
-            surf = r["surface"]
-            brd = r["breed"]
-            dist = int(r["distance_m"])
-            gate = int(r["start_gate"] or 5)
-
-            tp = track_profiles[trk]
-            tp["starts"] += 1
-            tp["wins"] += int(win)
-            if dist <= 1500 and gate <= 3:
-                tp["inside_starts"] += 1
-                tp["inside_wins"] += int(win)
-                buckets[(trk, surf, brd, "inside_gate_sprint")].append((win, p))
-            if dist <= 1500 and gate >= 9:
-                tp["outside_starts"] += 1
-                tp["outside_wins"] += int(win)
-                buckets[(trk, surf, brd, "outside_gate_sprint")].append((win, p))
-            if r.get("running_style") == "KACAK":
-                buckets[(trk, surf, brd, "lone_speed_kacak")].append((win, p))
-
-        active_rules_count = 0
-        evaluated_rules: list[dict[str, Any]] = []
-
-        for (trk, surf, brd, tag), pairs in buckets.items():
-            n = len(pairs)
-            obs = sum(x[0] for x in pairs) / max(1, n)
-            exp = sum(x[1] for x in pairs) / max(1, n)
-            delta = obs - exp
-            # Strict n >= 30 & |delta| >= 0.05 guard against single-race overfitting!
-            is_valid = (n >= MIN_RULE_SAMPLE_SIZE) and (abs(delta) >= MIN_RULE_EFFECT_DELTA)
-            adj = float(np.clip(delta * 1.4, -MAX_LEARNED_RULE_LOG_ODDS_ADJ, MAX_LEARNED_RULE_LOG_ODDS_ADJ)) if is_valid else 0.0
-
-            label_map = {
-                "inside_gate_sprint": "1500m ve altı koşularda iç kulvar (1-3) avantajı/sapması",
-                "outside_gate_sprint": "1500m ve altı koşularda dış kulvar (9+) dezavantajı/sapması",
-                "lone_speed_kacak": "Kaçak (önde giden) stilin gerçekleşen vs beklenen kazanma farkı",
-            }
-            desc = (
-                f"{trk} {surf} ({brd}): {label_map[tag]} — Örneklem n={n}, "
-                f"Beklenen %{exp*100:.1f} vs Gerçekleşen %{obs*100:.1f} (Fark {delta*100:+.1f} puan)."
+            # Strict triple guard: n >= 30 AND |effect_delta| >= 0.05 AND BH FDR q_value <= 0.10
+            is_valid = bool(
+                n >= MIN_RULE_SAMPLE_SIZE
+                and abs(delta) >= MIN_RULE_EFFECT_DELTA
+                and q_val <= MAX_RULE_FDR_Q
             )
-            rule_key = f"{trk.lower()}_{surf.lower()}_{brd.lower()}_{tag}"
+            adj = (
+                float(np.clip(delta * 1.4, -MAX_LEARNED_RULE_LOG_ODDS_ADJ, MAX_LEARNED_RULE_LOG_ODDS_ADJ))
+                if is_valid
+                else 0.0
+            )
+            scope_lbl = f"{trk} {surf} ({brd})" if trk else f"GENEL {surf} ({brd})"
+            desc = (
+                f"{scope_lbl}: {FACTOR_LABEL_MAP[tag]} — Örneklem n={n}, "
+                f"Beklenen %{exp*100:.1f} vs Gerçekleşen %{obs*100:.1f} "
+                f"(Fark {delta*100:+.1f} puan, z={z:+.2f}, p={_fmt_q(p_val)}, FDR q={_fmt_q(q_val)}, "
+                f"ROI={_fmt_roi(roi_pct)})."
+            )
 
             conn.execute(
                 """
@@ -528,6 +1085,9 @@ def discover_and_sync_learned_rules(
                 )
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(rule_key) DO UPDATE SET
+                    scope_track = excluded.scope_track,
+                    scope_surface = excluded.scope_surface,
+                    scope_breed = excluded.scope_breed,
                     sample_size = excluded.sample_size,
                     observed_rate = excluded.observed_rate,
                     expected_rate = excluded.expected_rate,
@@ -557,11 +1117,19 @@ def discover_and_sync_learned_rules(
                 evaluated_rules.append(
                     {
                         "rule_key": rule_key,
+                        "scope_track": trk,
+                        "scope_surface": surf,
+                        "scope_breed": brd,
+                        "factor_key": tag,
                         "sample_size": n,
                         "observed_rate": obs,
                         "expected_rate": exp,
                         "effect_delta": delta,
-                        "adjustment_weight": adj,
+                        "z_score": z,
+                        "p_value": p_val,
+                        "q_value": q_val,
+                        "roi_pct": roi_pct,
+                        "adjustment_weight": round(adj, 4),
                         "description_tr": desc,
                     }
                 )
@@ -570,38 +1138,59 @@ def discover_and_sync_learned_rules(
     lessons_lines = [
         "# Öğrenilmiş İstatistiksel Dersler (`lessons_learned.md`)",
         "",
-        f"> Son Güncelleme: `{now}` | Aşırı Uyum (Overfitting) Koruması: Yalnızca **`n >= {MIN_RULE_SAMPLE_SIZE}`** ve **`|fark| >= %{MIN_RULE_EFFECT_DELTA*100:.0f}`** eşiğini geçen kalıplar aktif kural olarak uygulanır.",
+        (
+            f"> Son Güncelleme: `{now}` | Aşırı Uyum ve Çoklu Test (FDR) Koruması: "
+            f"Yalnızca **`n >= {MIN_RULE_SAMPLE_SIZE}`**, **`|fark| >= %{MIN_RULE_EFFECT_DELTA*100:.0f}`** ve "
+            f"**Benjamini-Hochberg `q <= {MAX_RULE_FDR_Q:.2f}`** üçlü eşiğini geçen kalıplar aktif kural olarak uygulanır."
+        ),
         "",
-        "## Aktif Doğrulanmış Kurallar",
+        "## Aktif FDR Doğrulanmış Kurallar",
         "",
     ]
     if evaluated_rules:
-        for r in sorted(evaluated_rules, key=lambda x: abs(x["effect_delta"]), reverse=True):
+        lessons_lines.extend(
+            [
+                "| Kural Anahtarı | n | Gerçekleşen % | Beklenen % | Fark (Δ) | z | FDR q | ROI % | Log-Odds Düzeltme |",
+                "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for r in sorted(evaluated_rules, key=lambda x: (x["q_value"], -abs(x["effect_delta"]))):
             lessons_lines.append(
-                f"- **`{r['rule_key']}`** (log-odds düzeltme: `{r['adjustment_weight']:+.3f}`): {r['description_tr']}"
+                f"| `{r['rule_key']}` | {r['sample_size']} | {_fmt_pct(r['observed_rate'])} | "
+                f"{_fmt_pct(r['expected_rate'])} | {r['effect_delta']*100:+.1f}p | "
+                f"{r['z_score']:+.2f} | {_fmt_q(r['q_value'])} | {_fmt_roi(r['roi_pct'])} | "
+                f"`{r['adjustment_weight']:+.3f}` |"
+            )
+        lessons_lines.append("")
+        for r in sorted(evaluated_rules, key=lambda x: (x["q_value"], -abs(x["effect_delta"]))):
+            lessons_lines.append(
+                f"- **`{r['rule_key']}`** (log-odds: `{r['adjustment_weight']:+.3f}`, FDR `q={_fmt_q(r['q_value'])}`): {r['description_tr']}"
             )
     else:
-        lessons_lines.append("- Şu an örneklem eşiğini (`n >= 30`) ve sapma eşiğini aşan aktif düzeltme kuralı bulunmuyor; mevcut model kalibrasyonu dengeli.")
-
-    (mem_dir / "lessons_learned.md").write_text("\n".join(lessons_lines) + "\n", encoding="utf-8")
-
-    prof_lines = [
-        "# Hipodrom İstatistiksel Profilleri (`hippodrome_profiles.md`)",
-        "",
-        f"> Son Güncelleme: `{now}` | Sadece TJK Yurt İçi Hipodromları",
-        "",
-        "| Hipodrom | Analiz Edilen Start | İç Kulvar (<=1500m, 1-3) Kazanma % | Dış Kulvar (<=1500m, 9+) Kazanma % |",
-        "| :--- | ---: | ---: | ---: |",
-    ]
-    for trk, tp in sorted(track_profiles.items()):
-        in_pct = (100.0 * tp["inside_wins"] / tp["inside_starts"]) if tp["inside_starts"] else 0.0
-        out_pct = (100.0 * tp["outside_wins"] / tp["outside_starts"]) if tp["outside_starts"] else 0.0
-        prof_lines.append(
-            f"| {trk} | {tp['starts']} | %{in_pct:.1f} (n={tp['inside_starts']}) | %{out_pct:.1f} (n={tp['outside_starts']}) |"
+        lessons_lines.append(
+            f"- Şu an `n >= {MIN_RULE_SAMPLE_SIZE}`, `|Δ| >= %{MIN_RULE_EFFECT_DELTA*100:.0f}` ve "
+            f"`FDR q <= {MAX_RULE_FDR_Q:.2f}` üçlü eşiğini aşan aktif düzeltme kuralı bulunmuyor; mevcut model kalibrasyonu dengeli."
         )
-    (mem_dir / "hippodrome_profiles.md").write_text("\n".join(prof_lines) + "\n", encoding="utf-8")
 
-    return {"active_rules": active_rules_count, "evaluated_buckets": len(buckets)}
+    lessons_path = mem_dir / "lessons_learned.md"
+    lessons_path.write_text("\n".join(lessons_lines) + "\n", encoding="utf-8")
+
+    hippo_path = _write_hippodrome_profiles_md(
+        study["hippodrome_profiles"],
+        now,
+        mem_dir / "hippodrome_profiles.md",
+    )
+
+    return {
+        "active_rules": active_rules_count,
+        "evaluated_buckets": len(candidates),
+        "fdr_threshold": MAX_RULE_FDR_Q,
+        "rules": evaluated_rules,
+        "overall_factors": study["overall_factors"],
+        "study_md_path": study["study_md_path"],
+        "lessons_md_path": str(lessons_path),
+        "hippodrome_md_path": str(hippo_path),
+    }
 
 
 def retrain_and_gate(

@@ -20,6 +20,7 @@ from backend.config import DEFAULT_COUPON_BUDGETS, DEFAULT_UNIT_COST_TL, normali
 from backend.db.analytics import query_historical_stats as _query_stats
 from backend.db.repository import get_db_summary, get_track_id
 from backend.db.schema import db_session, init_db
+from backend.engine.coupon_audit import analyze_historical_coupons, write_coupon_retrospective_md
 from backend.engine.coupons import generate_coupons_for_date
 from backend.engine.learning import settle_and_evaluate_date
 from backend.engine.models import predict_dates
@@ -103,7 +104,47 @@ def evaluate_post_mortem(race_date: str) -> str:
     """Tamamlanan yarış gününün kuponlarını TJK resmi kurallarıyla sonuçlandırır, Brier/Log-Loss/ROI ve öz-öğrenme güncellemesi yapar."""
     init_db()
     reports = settle_and_evaluate_date(race_date, sync_memory=True)
-    return json.dumps({"status": "ok", "race_date": race_date, "reports": reports}, ensure_ascii=False)
+    day_audit = analyze_historical_coupons(date_from=race_date, date_to=race_date)
+    return json.dumps(
+        {
+            "status": "ok",
+            "race_date": race_date,
+            "reports": reports,
+            "coupon_audit_summary": {
+                "total_settled_coupons": day_audit["meta"]["total_settled_coupons"],
+                "dominance_violations": day_audit["dominance_violations"]["count"],
+                "subset_violation_cards": day_audit["dominance_violations"].get("subset_violation_cards", 0),
+                "near_miss_5of6_count": len(day_audit.get("near_miss_5of6", [])),
+                "tier_summary": day_audit["tier_summary"],
+            },
+        },
+        ensure_ascii=False,
+    )
+
+
+@mcp.tool()
+def audit_historical_coupons(
+    tier: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    write_markdown: bool = False,
+) -> str:
+    """Sonuçlanmış geçmiş kuponlarda kademe ROI, 5/6 kırılma maliyeti, model sırası ve EKONOMIK⊆DENGELI⊆GENIS monotonluk denetimi yapar."""
+    init_db()
+    tier_filter: list[str] | str | None = None
+    if tier:
+        parts = [t.strip() for t in tier.split(",") if t.strip()]
+        tier_filter = parts if len(parts) > 1 else (parts[0] if parts else None)
+    audit = analyze_historical_coupons(
+        tier_filter=tier_filter,
+        date_from=date_from,
+        date_to=date_to,
+    )
+    payload: dict[str, Any] = {"status": "ok", **audit}
+    if write_markdown:
+        md_path = write_coupon_retrospective_md(audit)
+        payload["retrospective_md_path"] = str(md_path)
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @mcp.tool()

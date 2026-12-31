@@ -148,6 +148,7 @@ class FeatureRow:
     running_style: str
     features: list[float]
     sub_scores: dict[str, float]
+    ekuri_group: str | None = None
 
 
 def build_point_in_time_dataset(
@@ -244,6 +245,8 @@ def build_point_in_time_dataset(
     sire_wet: dict[str, list[int]] = defaultdict(lambda: [0, 0])
     dam_sire_surface: dict[tuple[str, str], list[int]] = defaultdict(lambda: [0, 0])
     gate_bucket_stats: dict[tuple[int, str, str, int], list[int]] = defaultdict(lambda: [0, 0])
+    # Rolling point-in-time Welford stats [count, mean, m2] of raw speed (m/s) per (breed, surface, dist_bucket)
+    speed_bucket_stats: dict[tuple[str, str, str], list[float]] = defaultdict(lambda: [0.0, 0.0, 0.0])
 
     out_rows: list[FeatureRow] = []
 
@@ -279,25 +282,75 @@ def build_point_in_time_dataset(
                     if r["ekuri_group"]:
                         ekuri_counts[str(r["ekuri_group"])] += 1
 
-                # Infer each runner's running style from strictly past history & gate/sire cues
+                # Infer each runner's running style from strictly past history (< rdate_str) & pre-race cues
+                w800_par = 53.8 if breed == "INGILIZ" else 57.0
                 inferred_styles: dict[int, str] = {}
                 for r in runners:
                     hid = int(r["horse_id"])
                     hh = horse_hist.get(hid, [])
+                    sire_name = r["sire"] or ""
+                    sp_w, sp_s = sire_dist.get((sire_name, "Sprint"), [0, 0])
+                    uz_w, uz_s = sire_dist.get((sire_name, "Uzun"), [0, 0])
+                    sire_pace = (_eb_rate(sp_w, sp_s, 0.11, 15.0) - _eb_rate(uz_w, uz_s, 0.11, 15.0)) * 10.0
+
+                    w_cue = (
+                        float(np.clip((w800_par - float(r["workout_800_sec"])) / 2.2, -0.8, 0.8))
+                        if r["workout_800_sec"]
+                        else 0.0
+                    )
+                    gate_r = int(r["start_gate"] or r["program_no"])
+                    rel_stall_r = float(gate_r - 1) / max(1, field_size - 1)
+
                     if hh:
-                        # Horses with strong sprint wins / fast early speed tend to be KACAK
-                        sprint_wins = sum(1 for x in hh if x["dist"] <= 1400 and x["pos"] <= 2)
-                        long_closes = sum(1 for x in hh if x["dist"] >= 1800 and x["pos"] <= 3)
-                        avg_speed = float(np.mean([x["speed"] for x in hh[-4:]]))
-                        if sprint_wins >= 1 and avg_speed > 0.35:
+                        rec = hh[-6:]
+                        sprint_scores = [
+                            x["speed"] + (0.45 if x["pos"] <= 2 else (0.15 if x["pos"] <= 4 else -0.15))
+                            for x in rec
+                            if x["dist"] <= 1400
+                        ]
+                        long_scores = [
+                            x["speed"] + (0.45 if x["pos"] <= 2 else (0.15 if x["pos"] <= 4 else -0.15))
+                            for x in rec
+                            if x["dist"] >= 1800
+                        ]
+                        s_sig = (sum(sprint_scores) / (len(sprint_scores) + 1.5)) if sprint_scores else 0.0
+                        l_sig = (sum(long_scores) / (len(long_scores) + 1.5)) if long_scores else 0.0
+                        dist_pace_signal = s_sig - l_sig
+
+                        recent_speed = float(np.mean([x["speed"] for x in rec[-4:]]))
+                        recent_son800 = float(np.mean([x["son800_idx"] for x in rec[-4:]]))
+                        closing_kick = max(0.0, recent_son800)
+
+                        pace_idx = (
+                            0.60 * dist_pace_signal
+                            + 0.35 * recent_speed
+                            - 0.55 * closing_kick
+                            + 0.35 * sire_pace
+                            + 0.20 * w_cue
+                            + (0.5 - rel_stall_r) * 0.12
+                        )
+                        if pace_idx >= 0.32:
                             st = "KACAK"
-                        elif long_closes >= 1 or (hh[-1]["son800_idx"] > 0.35):
+                        elif pace_idx <= -0.22:
                             st = "BEKLEME"
                         else:
                             st = "TAKIPCI"
                     else:
-                        # Debut style prior from distance/sire
-                        st = "KACAK" if distance_m <= 1300 else ("BEKLEME" if distance_m >= 1900 else "TAKIPCI")
+                        # Debut runner prior from pre-race sire/workout/EID/distance/gate cues
+                        eid_cue = (
+                            float(np.clip((par_sec - float(r["eid_sec"])) / 2.2, -0.8, 0.8))
+                            if r["eid_sec"]
+                            else 0.0
+                        )
+                        dist_prior = 0.22 if distance_m <= 1300 else (-0.22 if distance_m >= 1900 else 0.0)
+                        gate_cue = (0.5 - rel_stall_r) * 0.36
+                        pace_idx = 0.50 * sire_pace + 0.40 * w_cue + 0.30 * eid_cue + dist_prior + gate_cue
+                        if pace_idx >= 0.22:
+                            st = "KACAK"
+                        elif pace_idx <= -0.18:
+                            st = "BEKLEME"
+                        else:
+                            st = "TAKIPCI"
                     inferred_styles[int(r["entry_id"])] = st
 
                 race_kacak_count = sum(
@@ -481,10 +534,12 @@ def build_point_in_time_dataset(
                             running_style=style,
                             features=feat_vec,
                             sub_scores=sub_scores,
+                            ekuri_group=str(r["ekuri_group"]).strip() if r["ekuri_group"] else None,
                         )
                     )
 
         # Pass 2: Commit completed results of day `rdate_str` into history AFTER all day features are built
+        day_speed_updates: list[tuple[tuple[str, str, str], float]] = []
         for race_id, runners in days_map[rdate_str].items():
             first = runners[0]
             if first["status"] != "completed":
@@ -498,7 +553,12 @@ def build_point_in_time_dataset(
             prize = float(first["first_prize_tl"] or 300000.0)
             par_sec = _par_speed_sec(breed, surface, distance_m)
             son800_par = 50.0 if breed == "INGILIZ" else 54.0
-            son800_idx = (son800_par - float(first["son_800_sec"])) if first["son_800_sec"] else 0.0
+            raw_son800 = (
+                float(np.clip(son800_par - float(first["son_800_sec"]), -4.0, 4.0))
+                if first["son_800_sec"] and float(first["son_800_sec"]) > 0
+                else None
+            )
+            bkey = (breed, surface, d_bucket)
 
             for r in runners:
                 if r["scratched"] or r["finish_position"] is None:
@@ -514,11 +574,33 @@ def build_point_in_time_dataset(
                 gate = int(r["start_gate"] or r["program_no"])
                 gate_grp = 0 if gate <= 3 else (1 if gate <= 7 else 2)
 
-                # Speed rating: positive = faster than par
-                if r["finish_time_sec"]:
-                    speed_val = (par_sec - float(r["finish_time_sec"])) / max(1.0, distance_m / 1000.0)
+                # Empirical point-in-time z-score speed per (breed, surface, distance_bucket);
+                # uses strictly prior (< rdate_str) Welford stats, falling back to _par_speed_sec when n < 15.
+                if r["finish_time_sec"] and float(r["finish_time_sec"]) > 0 and distance_m > 0:
+                    raw_mps = float(distance_m) / float(r["finish_time_sec"])
+                    n_b, mean_b, m2_b = speed_bucket_stats[bkey]
+                    if n_b >= 15.0:
+                        std_b = max(0.05, math.sqrt(m2_b / max(1.0, n_b - 1.0)))
+                        speed_val = float(np.clip((raw_mps - mean_b) / std_b, -4.0, 4.0))
+                    else:
+                        par_mps = float(distance_m) / max(1.0, par_sec)
+                        speed_val = float(np.clip((raw_mps - (par_mps - 0.25)) / 0.32, -4.0, 4.0))
+                    if 8.0 <= raw_mps <= 22.0:
+                        day_speed_updates.append((bkey, raw_mps))
                 else:
-                    speed_val = (3.5 - min(8, pos)) * 0.35
+                    speed_val = float(np.clip((4.0 - min(9, pos)) * 0.35, -3.0, 3.0))
+
+                # Position-discounted closing split: beaten 6th+ horses never receive positive leader credit
+                if raw_son800 is None:
+                    runner_son800_idx = 0.0
+                elif pos <= 5:
+                    pos_credit = (1.0, 0.72, 0.45, 0.18, 0.05)[pos - 1]
+                    if raw_son800 >= 0.0:
+                        runner_son800_idx = raw_son800 * pos_credit
+                    else:
+                        runner_son800_idx = raw_son800 * (0.5 + 0.5 * pos_credit)
+                else:
+                    runner_son800_idx = min(0.0, raw_son800 * 0.5) - 0.10 * min(4, pos - 5)
 
                 j_rec_now = [x for x in jockey_hist.get(jname, []) if (rdate - x[0]).days <= 90]
                 cur_j_rate = _eb_rate(sum(x[2] for x in j_rec_now), len(j_rec_now), 0.11, 20.0)
@@ -533,7 +615,7 @@ def build_point_in_time_dataset(
                         "is_wet": is_wet,
                         "pos": pos,
                         "speed": speed_val,
-                        "son800_idx": son800_idx,
+                        "son800_idx": runner_son800_idx,
                         "weight": float(r["weight_kg"] or 56.5),
                         "prize": prize,
                         "equipment": r["equipment"],
@@ -567,5 +649,14 @@ def build_point_in_time_dataset(
                     dam_sire_surface[(dam_sire, surface)][1] += 1
                 gate_bucket_stats[(track_id, surface, d_bucket, gate_grp)][0] += win
                 gate_bucket_stats[(track_id, surface, d_bucket, gate_grp)][1] += 1
+
+        # Update rolling Welford speed stats AFTER all completed races of day `rdate_str`
+        for bkey, raw_mps in day_speed_updates:
+            st_b = speed_bucket_stats[bkey]
+            st_b[0] += 1.0
+            delta = raw_mps - st_b[1]
+            st_b[1] += delta / st_b[0]
+            delta2 = raw_mps - st_b[1]
+            st_b[2] += delta * delta2
 
     return out_rows

@@ -15,13 +15,15 @@ from backend.db.analytics import query_historical_stats, refresh_analytics_parqu
 from backend.db.repository import get_db_summary, purge_benchmark_data
 from backend.db.schema import db_session, init_db
 from backend.engine.agent_research import build_track_research_dossier, save_agent_report
+from backend.engine.coupon_audit import analyze_historical_coupons, write_coupon_retrospective_md
 from backend.engine.coupons import generate_coupons_for_date
 from backend.engine.learning import (
     discover_and_sync_learned_rules,
+    mine_winning_horse_factors,
     retrain_and_gate,
     settle_and_evaluate_date,
 )
-from backend.engine.models import load_champion_models, predict_dates
+from backend.engine.models import load_champion_models, predict_dates, walk_forward_oos_predict
 from backend.engine.prelock import (
     istanbul_now,
     record_morning_draft_locks,
@@ -245,6 +247,22 @@ def main(argv: list[str] | None = None) -> int:
     p_stats.add_argument("--surface", type=str, default=None)
     p_stats.add_argument("--breed", type=str, default=None)
 
+    p_caudit = sub.add_parser("coupon-audit", help="Geçmiş kuponları denetle ve retrospektif rapor üret")
+    p_caudit.add_argument("--tier", type=str, default=None)
+    p_caudit.add_argument("--date-from", type=str, default=None)
+    p_caudit.add_argument("--date-to", type=str, default=None)
+    p_caudit.add_argument("--no-markdown", action="store_true")
+
+    p_mf = sub.add_parser("mine-factors", help="10 faktörlü BH-FDR kazanan at istatistik madenciliği çalıştır")
+    p_mf.add_argument("--no-markdown", action="store_true")
+
+    p_wf = sub.add_parser("walk-forward-oos", help="Kronolojik sıfır-sızıntılı Walk-Forward OOS tahmini çalıştır")
+    p_wf.add_argument("--min-train-days", type=int, default=90)
+    p_wf.add_argument("--step-days", type=int, default=21)
+    p_wf.add_argument("--no-persist", action="store_true")
+    p_wf.add_argument("--regenerate-coupons", action="store_true")
+    p_wf.add_argument("--max-coupon-days", type=int, default=60)
+
     sub.add_parser("purge-benchmark", help="Simülasyon/kalibrasyon (benchmark_seed) verilerini temizle")
 
     p_srv = sub.add_parser("serve", help="FastAPI + Web Arayüz sunucusunu başlat")
@@ -410,6 +428,55 @@ def main(argv: list[str] | None = None) -> int:
             _print_json(rows)
         else:
             _print_json(get_db_summary())
+        return 0
+
+    if args.cmd == "coupon-audit":
+        tier_filter = [t.strip() for t in args.tier.split(",") if t.strip()] if args.tier else None
+        audit = analyze_historical_coupons(
+            tier_filter=tier_filter,
+            date_from=args.date_from,
+            date_to=args.date_to,
+        )
+        out = dict(audit)
+        if not args.no_markdown:
+            md_path = write_coupon_retrospective_md(audit)
+            out["retrospective_md_path"] = str(md_path)
+        _print_json(out)
+        return 0
+
+    if args.cmd == "mine-factors":
+        study = mine_winning_horse_factors(write_markdown=not args.no_markdown)
+        _print_json(study)
+        return 0
+
+    if args.cmd == "walk-forward-oos":
+        persist = not args.no_persist
+        wf_res = walk_forward_oos_predict(
+            min_train_days=args.min_train_days,
+            step_days=args.step_days,
+            persist=persist,
+        )
+        out: dict[str, Any] = {"walk_forward": wf_res}
+        if args.regenerate_coupons and persist:
+            oos_dates = wf_res.get("oos_dates") or []
+            target_dates = oos_dates[-args.max_coupon_days :] if args.max_coupon_days > 0 else oos_dates
+            gen_count = 0
+            settled_days = 0
+            for rd in target_dates:
+                coups = generate_coupons_for_date(rd, lock_phase="WF_OOS_RETRO")
+                gen_count += len(coups)
+                settle_and_evaluate_date(rd, sync_memory=False)
+                settled_days += 1
+            if settled_days > 0:
+                discover_and_sync_learned_rules()
+            out["oos_coupons"] = {
+                "target_dates_count": len(target_dates),
+                "first_date": target_dates[0] if target_dates else None,
+                "last_date": target_dates[-1] if target_dates else None,
+                "coupons_generated": gen_count,
+                "days_settled": settled_days,
+            }
+        _print_json(out)
         return 0
 
     if args.cmd == "purge-benchmark":

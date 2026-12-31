@@ -1,6 +1,7 @@
-import React, { useState } from 'react';
-import { CheckCircle2, RefreshCw, Ticket, TrendingUp, XCircle } from 'lucide-react';
-import type { AltiliLock, CouponRecord } from '../types';
+import React, { useEffect, useState } from 'react';
+import { CheckCircle2, RefreshCw, ShieldCheck, Ticket, TrendingUp, XCircle } from 'lucide-react';
+import { api } from '../api';
+import type { AltiliLock, CouponAuditResponse, CouponRecord } from '../types';
 import { PreLockBanner } from './PreLockBanner';
 
 interface Props {
@@ -23,6 +24,11 @@ export const CouponsTab: React.FC<Props> = ({ raceDate, coupons, locks, isStatic
   const [genis, setGenis] = useState(1500);
   const [unitCost, setUnitCost] = useState(1.25);
   const [busy, setBusy] = useState(false);
+  const [audit, setAudit] = useState<CouponAuditResponse | null>(null);
+
+  useEffect(() => {
+    api.getCouponAudit().then(setAudit).catch(() => {});
+  }, []);
 
   const handleRecalc = async () => {
     setBusy(true);
@@ -39,10 +45,62 @@ export const CouponsTab: React.FC<Props> = ({ raceDate, coupons, locks, isStatic
     return acc;
   }, {});
 
+  // Check strict subset monotonicity EKONOMIK ⊆ DENGELI ⊆ GENIS on currently displayed coupons
+  const cardMonotonicityOk = Object.values(byTrack).every((list) => {
+    const eko = list.find((c) => c.tier === 'EKONOMIK');
+    const den = list.find((c) => c.tier === 'DENGELI');
+    const gen = list.find((c) => c.tier === 'GENIS');
+    const isSubset = (a?: CouponRecord, b?: CouponRecord) => {
+      if (!a || !b || a.legs.length !== b.legs.length) return true;
+      return a.legs.every((legA: any, idx: number) => {
+        const setB = new Set<number>(b.legs[idx]?.program_nos || []);
+        return (legA.program_nos || []).every((p: number) => setB.has(p));
+      });
+    };
+    return isSubset(eko, den) && isSubset(den, gen) && isSubset(eko, gen);
+  });
+
+  const histHits6 = audit
+    ? ['EKONOMIK', 'DENGELI', 'GENIS'].reduce((s, t) => s + (audit.tier_summary[t]?.hits || 0), 0)
+    : 0;
+  const histNearMiss = audit ? audit.near_miss_5of6.length : 0;
+  const histDomViol = audit ? audit.dominance_violations.count : 0;
+
   return (
     <div className="space-y-6">
       {/* Dynamic T-30m Lock & Delta Summary */}
       <PreLockBanner locks={locks} />
+
+      {/* Monotonicity Guarantee & Historical Audit Strip */}
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-2.5 text-xs">
+        <div className="flex items-center gap-2 font-semibold text-emerald-300">
+          <ShieldCheck className="h-4 w-4 shrink-0" />
+          <span>
+            Katı Kademe Monotonluğu: <span className="font-mono">EKONOMIK ⊆ DENGELI ⊆ GENIS</span>
+          </span>
+          <span
+            className={`rounded px-2 py-0.5 text-[10px] font-bold ${
+              cardMonotonicityOk ? 'bg-emerald-500/20 text-emerald-200' : 'bg-amber-500/20 text-amber-200'
+            }`}
+          >
+            {cardMonotonicityOk ? 'DOĞRULANDI' : 'YENİDEN OPTİMİZE ÖNERİLİR'}
+          </span>
+        </div>
+        {audit && (
+          <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-300">
+            <span className="rounded bg-slate-900/80 px-2 py-0.5">
+              Geçmiş 6&apos;lı İsabet: <strong className="text-emerald-400">{histHits6}</strong>
+            </span>
+            <span className="rounded bg-slate-900/80 px-2 py-0.5">
+              5/6 Tek Ayak: <strong className="text-amber-300">{histNearMiss}</strong>
+            </span>
+            <span className="rounded bg-slate-900/80 px-2 py-0.5">
+              Kademe İnversiyonu:{' '}
+              <strong className={histDomViol === 0 ? 'text-emerald-400' : 'text-rose-400'}>{histDomViol}</strong>
+            </span>
+          </div>
+        )}
+      </div>
 
       {/* Interactive Budget Optimizer Bar */}
       <div className="rounded-xl border border-slate-800 bg-slate-900/80 p-4">

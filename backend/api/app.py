@@ -29,9 +29,11 @@ from backend.db.analytics import (
 from backend.db.repository import get_db_summary, purge_benchmark_data
 from backend.db.schema import db_session, init_db
 from backend.engine.agent_research import get_agent_reports
+from backend.engine.coupon_audit import analyze_historical_coupons
 from backend.engine.coupons import compute_shannon_entropy, generate_coupons_for_date
 from backend.engine.learning import (
     get_learning_dashboard_data,
+    mine_winning_horse_factors,
     retrain_and_gate,
     settle_and_evaluate_date,
 )
@@ -323,6 +325,23 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
         )
         return {"status": "ok", "coupons": res}
 
+    @app.get("/api/coupons/audit")
+    def api_coupons_audit(
+        tier: str | None = Query(default=None),
+        date_from: str | None = Query(default=None),
+        date_to: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        tier_filter: list[str] | str | None = None
+        if tier:
+            parts = [t.strip() for t in tier.split(",") if t.strip()]
+            tier_filter = parts if len(parts) > 1 else (parts[0] if parts else None)
+        return analyze_historical_coupons(
+            db_path=active_db,
+            tier_filter=tier_filter,
+            date_from=date_from,
+            date_to=date_to,
+        )
+
     @app.get("/api/analytics/overview")
     def api_analytics_overview(
         track_name: str | None = Query(default=None),
@@ -371,6 +390,10 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
     @app.get("/api/learning/dashboard")
     def api_learning_dashboard() -> dict[str, Any]:
         return get_learning_dashboard_data(db_path=active_db)
+
+    @app.get("/api/learning/winning-factors")
+    def api_learning_winning_factors() -> dict[str, Any]:
+        return mine_winning_horse_factors(db_path=active_db, write_markdown=False)
 
     @app.post("/api/actions/sync-day")
     async def api_action_sync_day(req: DateActionRequest) -> dict[str, Any]:

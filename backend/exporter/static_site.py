@@ -13,8 +13,9 @@ from backend.db.analytics import get_analytics_overview, refresh_analytics_parqu
 from backend.db.repository import get_db_summary, utcnow_iso
 from backend.db.schema import db_session
 from backend.engine.agent_research import get_agent_reports
+from backend.engine.coupon_audit import analyze_historical_coupons
 from backend.engine.coupons import compute_shannon_entropy
-from backend.engine.learning import get_learning_dashboard_data
+from backend.engine.learning import get_learning_dashboard_data, mine_winning_horse_factors
 from backend.scraper.tjk_client import check_cooldown
 
 DEFAULT_PUBLIC_STATIC_DIR = BASE_DIR / "frontend" / "public" / "static_data"
@@ -242,16 +243,31 @@ def export_static_site(
             exported_days += 1
 
     learning = get_learning_dashboard_data(db_path=target_db)
+    coupon_audit = analyze_historical_coupons(db_path=target_db)
+    winning_factors = mine_winning_horse_factors(db_path=target_db, write_markdown=False)
+
     manifest = {
         "mode": "static_cloud",
         "generated_at": utcnow_iso(),
         "health": health_payload,
         "dates": dates_list,
         "learning": learning,
+        "analytics_summary": {
+            "version": "2.0",
+            "coupon_audit_settled": coupon_audit["meta"]["total_settled_coupons"],
+            "coupon_audit_6li_cards": coupon_audit["meta"]["total_settled_6li_cards"],
+            "dominance_violations": coupon_audit["dominance_violations"]["count"],
+            "subset_violation_cards": coupon_audit["dominance_violations"].get("subset_violation_cards", 0),
+            "near_miss_5of6_count": len(coupon_audit.get("near_miss_5of6", [])),
+            "winning_factors_races": winning_factors["total_races"],
+            "winning_factors_active_fdr": sum(
+                1 for f in winning_factors.get("overall_factors", []) if f.get("significant_fdr")
+            ),
+        },
     }
     (dest / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
 
-    # Precompute analytics slices for static mobile filtering
+    # Precompute analytics slices + coupon audit + winning factors for static mobile mode
     slices: dict[str, Any] = {}
     for brd in ("ALL", "INGILIZ", "ARAP"):
         for surf in ("ALL", "Çim", "Kum", "Sentetik"):
@@ -260,7 +276,12 @@ def export_static_site(
                 surface=None if surf == "ALL" else surf,
                 db_path=target_db,
             )
-    (dest / "analytics.json").write_text(json.dumps({"slices": slices}, ensure_ascii=False), encoding="utf-8")
+    analytics_payload = {
+        "slices": slices,
+        "coupon_audit": coupon_audit,
+        "winning_factors": winning_factors,
+    }
+    (dest / "analytics.json").write_text(json.dumps(analytics_payload, ensure_ascii=False), encoding="utf-8")
 
     # Mirror into frontend/dist/static_data if production build already exists
     if out_dir is None and FRONTEND_DIST_DIR.exists():
@@ -273,5 +294,7 @@ def export_static_site(
         "out_dir": str(dest),
         "exported_days": exported_days,
         "analytics_slices": len(slices),
+        "coupon_audit_settled": coupon_audit["meta"]["total_settled_coupons"],
+        "winning_factors_races": winning_factors["total_races"],
         "generated_at": manifest["generated_at"],
     }

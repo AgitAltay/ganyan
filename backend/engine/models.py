@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 import pickle
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,114 @@ from backend.db.repository import utcnow_iso
 from backend.db.schema import db_session
 from backend.engine.exotics import compute_harville_exotics
 from backend.engine.features import STAGE1_FEATURE_NAMES, FeatureRow, build_point_in_time_dataset
+
+
+_FEAT_IDX: dict[str, int] = {name: i for i, name in enumerate(STAGE1_FEATURE_NAMES)}
+_LGBM_SUPPORTS_EVAL_XY: bool = "eval_X" in inspect.signature(lgb.LGBMRanker.fit).parameters
+BENTER_SUM_REG_LAMBDA: float = 0.02
+
+
+def _feat(row: FeatureRow, name: str, default: float = 0.0) -> float:
+    idx = _FEAT_IDX.get(name)
+    if idx is None or idx >= len(row.features):
+        return default
+    return float(row.features[idx])
+
+
+def _make_ranker() -> lgb.LGBMRanker:
+    return lgb.LGBMRanker(
+        objective="lambdarank",
+        n_estimators=180,
+        learning_rate=0.045,
+        num_leaves=23,
+        min_child_samples=30,
+        subsample=0.82,
+        subsample_freq=1,
+        colsample_bytree=0.80,
+        reg_alpha=0.5,
+        reg_lambda=1.5,
+        random_state=42,
+        verbosity=-1,
+    )
+
+
+def _fit_ranker(
+    ranker: lgb.LGBMRanker,
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    g_train: list[int],
+    X_cal: np.ndarray,
+    y_cal: np.ndarray,
+    g_cal: list[int],
+) -> None:
+    """Fit LGBMRanker cleanly using eval_X/eval_y on LightGBM 4.7+ (no deprecation warning)."""
+    fit_kwargs: dict[str, Any] = {
+        "group": g_train,
+        "eval_group": [g_cal],
+        "callbacks": [lgb.early_stopping(25, verbose=False)],
+    }
+    if _LGBM_SUPPORTS_EVAL_XY:
+        fit_kwargs["eval_X"] = (X_cal,)
+        fit_kwargs["eval_y"] = (y_cal,)
+    else:
+        fit_kwargs["eval_set"] = [(X_cal, y_cal)]
+    ranker.fit(X_train, y_train, **fit_kwargs)
+
+
+def _fit_stage2_calibration(
+    ranker: lgb.LGBMRanker,
+    cal_groups: list[list[FeatureRow]],
+) -> tuple[float, float, float]:
+    """Fit Stage 1 temperature T and regularized Stage 2 Benter (alpha, beta) on calibration races."""
+    cal_active_lists: list[list[FeatureRow]] = []
+    cal_raw_scores: list[np.ndarray] = []
+    for grp in cal_groups:
+        act = [r for r in grp if not r.scratched and r.finish_position is not None]
+        if len(act) < 2 or not any(r.finish_position == 1 for r in act):
+            continue
+        X_r = np.asarray([r.features for r in act], dtype=np.float64)
+        cal_active_lists.append(act)
+        cal_raw_scores.append(ranker.predict(X_r))
+
+    if not cal_active_lists:
+        return 1.0, 0.55, 0.45
+
+    def _temp_nll(temp: float) -> float:
+        total_nll = 0.0
+        for act, sc in zip(cal_active_lists, cal_raw_scores):
+            p = _softmax(sc / temp)
+            w_idx = next(i for i, r in enumerate(act) if r.finish_position == 1)
+            total_nll -= math.log(max(1e-7, float(p[w_idx])))
+        return total_nll / max(1, len(cal_active_lists))
+
+    res_t = minimize_scalar(_temp_nll, bounds=(0.15, 5.0), method="bounded")
+    temperature = float(res_t.x)
+
+    cal_pure_probs = [_softmax(sc / temperature) for sc in cal_raw_scores]
+    cal_agf_probs = [_extract_agf_probs(act) for act in cal_active_lists]
+
+    def _benter_nll(params: np.ndarray) -> float:
+        alpha, beta = float(params[0]), float(params[1])
+        nll = 0.0
+        cnt = 0
+        for act, p_pure, p_agf in zip(cal_active_lists, cal_pure_probs, cal_agf_probs):
+            if p_agf is None:
+                continue
+            logits = alpha * np.log(np.clip(p_pure, 1e-6, 1.0)) + beta * np.log(np.clip(p_agf, 1e-6, 1.0))
+            p_comb = _softmax(logits)
+            w_idx = next(i for i, r in enumerate(act) if r.finish_position == 1)
+            nll -= math.log(max(1e-7, float(p_comb[w_idx])))
+            cnt += 1
+        base_nll = (nll / cnt) if cnt > 0 else 0.0
+        return base_nll + BENTER_SUM_REG_LAMBDA * ((alpha + beta - 1.0) ** 2)
+
+    res_b = minimize(
+        _benter_nll,
+        x0=np.array([0.55, 0.45]),
+        bounds=[(0.15, 2.5), (0.10, 2.5)],
+        method="L-BFGS-B",
+    )
+    return temperature, float(res_b.x[0]), float(res_b.x[1])
 
 
 def _softmax(scores: np.ndarray) -> np.ndarray:
@@ -151,77 +260,11 @@ def train_breed_model(
     X_train, y_train, g_train = _make_xy_groups(train_groups)
     X_cal, y_cal, g_cal = _make_xy_groups(cal_groups)
 
-    ranker = lgb.LGBMRanker(
-        objective="lambdarank",
-        n_estimators=180,
-        learning_rate=0.045,
-        num_leaves=23,
-        min_child_samples=30,
-        subsample=0.82,
-        subsample_freq=1,
-        colsample_bytree=0.80,
-        reg_alpha=0.5,
-        reg_lambda=1.5,
-        random_state=42,
-        verbosity=-1,
-    )
-    ranker.fit(
-        X_train,
-        y_train,
-        group=g_train,
-        eval_set=[(X_cal, y_cal)],
-        eval_group=[g_cal],
-        callbacks=[lgb.early_stopping(25, verbose=False)],
-    )
+    ranker = _make_ranker()
+    _fit_ranker(ranker, X_train, y_train, g_train, X_cal, y_cal, g_cal)
 
-    # Precompute raw Stage 1 scores on calibration set
-    cal_active_lists: list[list[FeatureRow]] = []
-    cal_raw_scores: list[np.ndarray] = []
-    for grp in cal_groups:
-        act = [r for r in grp if not r.scratched and r.finish_position is not None]
-        if len(act) < 2 or not any(r.finish_position == 1 for r in act):
-            continue
-        X_r = np.asarray([r.features for r in act], dtype=np.float64)
-        cal_active_lists.append(act)
-        cal_raw_scores.append(ranker.predict(X_r))
-
-    # 1. Fit Stage 1 temperature T so P_pure is well-calibrated
-    def _temp_nll(temp: float) -> float:
-        total_nll = 0.0
-        for act, sc in zip(cal_active_lists, cal_raw_scores):
-            p = _softmax(sc / temp)
-            w_idx = next(i for i, r in enumerate(act) if r.finish_position == 1)
-            total_nll -= math.log(max(1e-7, float(p[w_idx])))
-        return total_nll / max(1, len(cal_active_lists))
-
-    res_t = minimize_scalar(_temp_nll, bounds=(0.15, 5.0), method="bounded")
-    temperature = float(res_t.x)
-
-    # 2. Fit Stage 2 Benter (alpha, beta) combiner on calibration races with AGF
-    cal_pure_probs = [_softmax(sc / temperature) for sc in cal_raw_scores]
-    cal_agf_probs = [_extract_agf_probs(act) for act in cal_active_lists]
-
-    def _benter_nll(params: np.ndarray) -> float:
-        alpha, beta = float(params[0]), float(params[1])
-        nll = 0.0
-        cnt = 0
-        for act, p_pure, p_agf in zip(cal_active_lists, cal_pure_probs, cal_agf_probs):
-            if p_agf is None:
-                continue
-            logits = alpha * np.log(np.clip(p_pure, 1e-6, 1.0)) + beta * np.log(np.clip(p_agf, 1e-6, 1.0))
-            p_comb = _softmax(logits)
-            w_idx = next(i for i, r in enumerate(act) if r.finish_position == 1)
-            nll -= math.log(max(1e-7, float(p_comb[w_idx])))
-            cnt += 1
-        return nll / max(1, cnt)
-
-    res_b = minimize(
-        _benter_nll,
-        x0=np.array([0.75, 0.55]),
-        bounds=[(0.15, 2.5), (0.10, 2.5)],
-        method="L-BFGS-B",
-    )
-    alpha, beta = float(res_b.x[0]), float(res_b.x[1])
+    # 1-2. Fit Stage 1 temperature T and regularized Stage 2 Benter (alpha, beta)
+    temperature, alpha, beta = _fit_stage2_calibration(ranker, cal_groups)
 
     # 3. Strict Out-of-Sample Holdout Evaluation
     val_probs_pure: list[np.ndarray] = []
@@ -367,22 +410,74 @@ def _load_active_learned_rules(db_path: Path | str | None = None) -> list[dict[s
         ]
 
 
-def _rule_adjustment(row: FeatureRow, rules: list[dict[str, Any]]) -> float:
+def _rule_adjustment(
+    row: FeatureRow,
+    rules: list[dict[str, Any]],
+    *,
+    p_pure: float | None = None,
+    p_agf: float | None = None,
+    is_agf_fav: bool = False,
+) -> float:
+    """Apply all matching active learned_rules log-odds adjustments using STAGE1_FEATURE_NAMES indices."""
     adj = 0.0
     for rule in rules:
-        if rule["scope_track"] and rule["scope_track"] != row.track_name:
+        st = rule.get("scope_track")
+        if st and st != "ALL" and st != row.track_name:
             continue
-        if rule["scope_surface"] and rule["scope_surface"] != row.surface:
+        ss = rule.get("scope_surface")
+        if ss and ss != "ALL" and ss != row.surface:
             continue
-        if rule["scope_breed"] and rule["scope_breed"] != row.breed:
+        sb = rule.get("scope_breed")
+        if sb and sb != "ALL" and sb != row.breed:
             continue
-        rk = rule["rule_key"]
-        if "inside_gate" in rk and row.start_gate <= 3 and row.distance_m <= 1500:
-            adj += float(rule["adjustment_weight"])
-        elif "outside_gate" in rk and row.start_gate >= 9 and row.distance_m <= 1500:
-            adj += float(rule["adjustment_weight"])
-        elif "lone_speed" in rk and row.running_style == "KACAK":
-            adj += float(rule["adjustment_weight"])
+
+        rk = str(rule.get("rule_key") or "")
+        weight = float(rule.get("adjustment_weight") or 0.0)
+        if weight == 0.0:
+            continue
+
+        matched = False
+        if "inside_gate_sprint" in rk or "inside_gate" in rk:
+            matched = row.start_gate <= 3 and row.distance_m <= 1500
+        elif "outside_gate_sprint" in rk or "outside_gate" in rk:
+            matched = row.start_gate >= 9 and row.distance_m <= 1500
+        elif "lone_speed_kacak" in rk or "lone_speed" in rk:
+            matched = _feat(row, "style_is_kacak") >= 0.5 or row.running_style == "KACAK"
+        elif "wet_track_pedigree" in rk:
+            is_wet = _feat(row, "is_wet_track") >= 0.5
+            ped_ok = (
+                row.sub_scores.get("pedigree_score", 0.0) >= 60.0
+                if "pedigree_score" in row.sub_scores
+                else _feat(row, "sire_wet_win_rate") >= 0.13
+            )
+            matched = is_wet and ped_ok
+        elif "class_drop_edge" in rk:
+            matched = (
+                _feat(row, "prize_class_ratio") >= 1.20
+                or row.sub_scores.get("form_workout_score", 0.0) >= 68.0
+            )
+        elif "fresh_14_28d" in rk:
+            matched = _feat(row, "is_fresh_14_28d") >= 0.5
+        elif "layoff_60d_penalty" in rk:
+            matched = _feat(row, "is_layoff_60d_plus") >= 0.5
+        elif "equip_change_lift" in rk:
+            matched = (
+                _feat(row, "has_kg_change") >= 0.5
+                or _feat(row, "has_db_change") >= 0.5
+                or _feat(row, "has_any_equip_change") >= 0.5
+            )
+        elif "heavy_weight_arap" in rk:
+            matched = row.breed == "ARAP" and _feat(row, "weight_kg") >= 59.5
+        elif "false_agf_favorite" in rk:
+            if p_pure is not None and p_agf is not None and p_agf > 0.0:
+                edge_pct = ((p_pure / max(1e-4, p_agf)) - 1.0) * 100.0
+                matched = (is_agf_fav or p_agf >= 0.25) and edge_pct <= -18.0
+            elif row.agf_pct is not None:
+                matched = float(row.agf_pct) >= 30.0 and _feat(row, "hp_rank_pct") <= 0.45
+
+        if matched:
+            adj += weight
+
     return float(np.clip(adj, -MAX_LEARNED_RULE_LOG_ODDS_ADJ, MAX_LEARNED_RULE_LOG_ODDS_ADJ))
 
 
@@ -470,11 +565,18 @@ def predict_dates(
             p_agf_vec = _extract_agf_probs(active)
 
             extra_map = extra_entry_log_odds or {}
+            agf_fav_idx = int(np.argmax(p_agf_vec)) if p_agf_vec is not None else -1
             rule_adjs = np.asarray(
                 [
-                    _rule_adjustment(r, active_rules)
+                    _rule_adjustment(
+                        r,
+                        active_rules,
+                        p_pure=float(p_pure_vec[idx]),
+                        p_agf=float(p_agf_vec[idx]) if p_agf_vec is not None else None,
+                        is_agf_fav=(idx == agf_fav_idx),
+                    )
                     + float(np.clip(extra_map.get(r.entry_id, 0.0), -0.20, 0.20))
-                    for r in active
+                    for idx, r in enumerate(active)
                 ],
                 dtype=np.float64,
             )
@@ -550,6 +652,7 @@ def predict_dates(
                         "p_combined": p_comb,
                         "p_pure": p_pure,
                         "p_agf": p_agf,
+                        "ekuri_group": r.ekuri_group,
                     }
                 )
                 entries_scored += 1
@@ -603,4 +706,317 @@ def predict_dates(
         "races_scored": races_scored,
         "entries_scored": entries_scored,
         "active_champions": {k: v["version"] for k, v in champions.items()},
+    }
+
+
+def walk_forward_oos_predict(
+    db_path: Path | str | None = None,
+    min_train_days: int = 90,
+    step_days: int = 21,
+    *,
+    persist: bool = True,
+    breeds: tuple[str, ...] = ("INGILIZ", "ARAP"),
+) -> dict[str, Any]:
+    """Chronological rolling walk-forward out-of-sample predictor (strict zero in-sample leakage).
+
+    For every fold window `[fold_start, fold_end)`:
+      - Stage 1 LGBMRanker and Stage 2 Temperature + Benter (alpha, beta) are trained
+        STRICTLY on completed races with `race_date < fold_start`.
+      - Only races in `[fold_start, fold_end)` are scored out-of-sample.
+    """
+    target_db = Path(db_path) if db_path is not None else DB_PATH
+    all_rows = build_point_in_time_dataset(db_path=target_db, include_scheduled=False)
+    all_groups = [
+        g
+        for g in _group_by_race(all_rows)
+        if sum(1 for r in g if not r.scratched and r.finish_position is not None) >= 3
+        and any(r.finish_position == 1 for r in g if not r.scratched)
+    ]
+    if not all_groups:
+        return {
+            "folds": [],
+            "by_breed": {},
+            "overall": {"races": 0, "log_loss": 2.5, "brier": 0.12, "top1": 0.0, "top3": 0.0},
+            "oos_dates": [],
+            "races_scored": 0,
+            "entries_scored": 0,
+        }
+
+    all_dates = sorted({g[0].race_date for g in all_groups})
+    first_dt = date.fromisoformat(all_dates[0])
+    last_dt = date.fromisoformat(all_dates[-1])
+
+    fold_ranges: list[tuple[str, str]] = []
+    cur_start = first_dt + timedelta(days=max(1, int(min_train_days)))
+    step_td = timedelta(days=max(1, int(step_days)))
+    while cur_start <= last_dt:
+        cur_end = cur_start + step_td
+        fold_ranges.append((cur_start.isoformat(), cur_end.isoformat()))
+        cur_start = cur_end
+
+    groups_by_breed: dict[str, list[list[FeatureRow]]] = {
+        b: [g for g in all_groups if g[0].breed == b] for b in breeds
+    }
+
+    now = utcnow_iso()
+    fold_reports: list[dict[str, Any]] = []
+    oos_groups_all: list[list[FeatureRow]] = []
+    oos_comb_all: list[np.ndarray] = []
+    oos_pure_all: list[np.ndarray] = []
+    oos_agf_all: list[np.ndarray] = []
+
+    oos_by_breed_groups: dict[str, list[list[FeatureRow]]] = defaultdict(list)
+    oos_by_breed_comb: dict[str, list[np.ndarray]] = defaultdict(list)
+    oos_by_breed_pure: dict[str, list[np.ndarray]] = defaultdict(list)
+    oos_by_breed_agf: dict[str, list[np.ndarray]] = defaultdict(list)
+
+    oos_dates_seen: set[str] = set()
+    races_scored = 0
+    entries_scored = 0
+    pred_writes: list[tuple[Any, ...]] = []
+    exotic_writes: list[tuple[Any, ...]] = []
+
+    for fold_idx, (fold_start, fold_end) in enumerate(fold_ranges, start=1):
+        for breed in breeds:
+            b_groups = groups_by_breed.get(breed, [])
+            prior_groups = [g for g in b_groups if g[0].race_date < fold_start]
+            oos_groups = [g for g in b_groups if fold_start <= g[0].race_date < fold_end]
+            if len(prior_groups) < 20 or not oos_groups:
+                continue
+
+            prior_dates = sorted({g[0].race_date for g in prior_groups})
+            split_idx = max(1, int(len(prior_dates) * 0.80) - 1)
+            train_end = prior_dates[split_idx]
+            train_groups = [g for g in prior_groups if g[0].race_date <= train_end]
+            cal_groups = [g for g in prior_groups if g[0].race_date > train_end]
+            if len(cal_groups) < 8:
+                cal_groups = prior_groups[-max(8, len(prior_groups) // 5) :]
+                train_groups = prior_groups[:-len(cal_groups)] or prior_groups
+
+            X_train, y_train, g_train = _make_xy_groups(train_groups)
+            X_cal, y_cal, g_cal = _make_xy_groups(cal_groups)
+            if len(g_train) < 10 or len(g_cal) < 3:
+                continue
+
+            ranker = _make_ranker()
+            _fit_ranker(ranker, X_train, y_train, g_train, X_cal, y_cal, g_cal)
+            temperature, alpha, beta = _fit_stage2_calibration(ranker, cal_groups)
+
+            fold_groups_eval: list[list[FeatureRow]] = []
+            fold_comb_eval: list[np.ndarray] = []
+            fold_pure_eval: list[np.ndarray] = []
+            fold_agf_eval: list[np.ndarray] = []
+            model_ver = f"wf_oos_{breed.lower()}"
+
+            for grp in oos_groups:
+                active = [r for r in grp if not r.scratched and r.finish_position is not None]
+                scratched = [r for r in grp if r.scratched]
+                if len(active) < 2 or not any(r.finish_position == 1 for r in active):
+                    continue
+
+                X_oos = np.asarray([r.features for r in active], dtype=np.float64)
+                raw_scores = ranker.predict(X_oos)
+                p_pure_vec = _softmax(raw_scores / temperature)
+                p_agf_vec = _extract_agf_probs(active)
+                if p_agf_vec is not None:
+                    logits = alpha * np.log(np.clip(p_pure_vec, 1e-6, 1.0)) + beta * np.log(np.clip(p_agf_vec, 1e-6, 1.0))
+                    p_comb_vec = _softmax(logits)
+                    agf_eval_vec = p_agf_vec
+                else:
+                    p_comb_vec = p_pure_vec
+                    agf_eval_vec = p_pure_vec
+
+                fold_groups_eval.append(grp)
+                fold_comb_eval.append(p_comb_vec)
+                fold_pure_eval.append(p_pure_vec)
+                fold_agf_eval.append(agf_eval_vec)
+
+                oos_groups_all.append(grp)
+                oos_comb_all.append(p_comb_vec)
+                oos_pure_all.append(p_pure_vec)
+                oos_agf_all.append(agf_eval_vec)
+
+                oos_by_breed_groups[breed].append(grp)
+                oos_by_breed_comb[breed].append(p_comb_vec)
+                oos_by_breed_pure[breed].append(p_pure_vec)
+                oos_by_breed_agf[breed].append(agf_eval_vec)
+
+                oos_dates_seen.add(grp[0].race_date)
+                races_scored += 1
+
+                if persist:
+                    race_runners_for_exotics: list[dict[str, Any]] = []
+                    for idx, r in enumerate(active):
+                        p_pure = float(p_pure_vec[idx])
+                        p_comb = float(p_comb_vec[idx])
+                        p_agf = float(p_agf_vec[idx]) if p_agf_vec is not None else None
+                        fair_odds = round(1.0 / max(1e-4, p_comb), 2)
+                        edge_pct = round(((p_pure / max(1e-4, p_agf)) - 1.0) * 100.0, 2) if p_agf is not None else None
+                        is_val = 1 if (edge_pct is not None and edge_pct >= 15.0 and p_comb >= 0.08) else 0
+                        note = _compose_analyst_note(r, p_pure, p_agf, p_comb, edge_pct)
+                        pred_writes.append(
+                            (
+                                r.entry_id,
+                                model_ver,
+                                now,
+                                round(float(raw_scores[idx]), 5),
+                                round(p_pure, 6),
+                                round(p_agf, 6) if p_agf is not None else None,
+                                round(p_comb, 6),
+                                fair_odds,
+                                edge_pct,
+                                is_val,
+                                r.running_style,
+                                r.sub_scores["speed_score"],
+                                r.sub_scores["track_dist_score"],
+                                r.sub_scores["human_score"],
+                                r.sub_scores["pedigree_score"],
+                                r.sub_scores["form_workout_score"],
+                                r.sub_scores["pace_fit_score"],
+                                note,
+                            )
+                        )
+                        race_runners_for_exotics.append(
+                            {
+                                "program_no": r.program_no,
+                                "horse_name": r.horse_name,
+                                "scratched": 0,
+                                "p_combined": p_comb,
+                                "p_pure": p_pure,
+                                "p_agf": p_agf,
+                                "ekuri_group": r.ekuri_group,
+                            }
+                        )
+                        entries_scored += 1
+
+                    for r in scratched:
+                        pred_writes.append(
+                            (
+                                r.entry_id,
+                                model_ver,
+                                now,
+                                0.0,
+                                0.0,
+                                None,
+                                0.0,
+                                999.0,
+                                None,
+                                0,
+                                r.running_style,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                0.0,
+                                "KOŞMAZ (Çıkan At)",
+                            )
+                        )
+
+                    exotics = compute_harville_exotics(race_runners_for_exotics, gamma=DEFAULT_STERN_GAMMA, top_n=5)
+                    for ex in exotics:
+                        exotic_writes.append(
+                            (
+                                grp[0].race_id,
+                                model_ver,
+                                ex["bet_type"],
+                                ex["combo"],
+                                ex["probability"],
+                                ex["fair_odds"],
+                                ex["value_score"],
+                                ex["rationale"],
+                            )
+                        )
+                else:
+                    entries_scored += len(active)
+
+            if fold_groups_eval:
+                fold_reports.append(
+                    {
+                        "fold_index": fold_idx,
+                        "breed": breed,
+                        "fold_start": fold_start,
+                        "fold_end": fold_end,
+                        "train_races": len(train_groups),
+                        "cal_races": len(cal_groups),
+                        "oos_races": len(fold_groups_eval),
+                        "temperature": round(temperature, 4),
+                        "alpha": round(alpha, 4),
+                        "beta": round(beta, 4),
+                        "metrics_combined": _eval_race_probabilities(fold_groups_eval, fold_comb_eval),
+                        "metrics_pure": _eval_race_probabilities(fold_groups_eval, fold_pure_eval),
+                        "metrics_agf_baseline": _eval_race_probabilities(fold_groups_eval, fold_agf_eval),
+                    }
+                )
+
+    if persist and (pred_writes or exotic_writes):
+        with db_session(target_db) as conn:
+            conn.executemany(
+                """
+                INSERT INTO predictions (
+                    race_entry_id, model_version, created_at, pure_score, p_pure, p_agf,
+                    p_combined, fair_odds, edge_pct, is_value, running_style,
+                    speed_score, track_dist_score, human_score, pedigree_score,
+                    form_workout_score, pace_fit_score, analyst_note
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(race_entry_id, model_version) DO UPDATE SET
+                    created_at = excluded.created_at,
+                    pure_score = excluded.pure_score,
+                    p_pure = excluded.p_pure,
+                    p_agf = excluded.p_agf,
+                    p_combined = excluded.p_combined,
+                    fair_odds = excluded.fair_odds,
+                    edge_pct = excluded.edge_pct,
+                    is_value = excluded.is_value,
+                    running_style = excluded.running_style,
+                    speed_score = excluded.speed_score,
+                    track_dist_score = excluded.track_dist_score,
+                    human_score = excluded.human_score,
+                    pedigree_score = excluded.pedigree_score,
+                    form_workout_score = excluded.form_workout_score,
+                    pace_fit_score = excluded.pace_fit_score,
+                    analyst_note = excluded.analyst_note
+                """,
+                pred_writes,
+            )
+            conn.executemany(
+                """
+                INSERT INTO exotic_predictions (
+                    race_id, model_version, bet_type, combo, probability, fair_odds, value_score, rationale
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(race_id, model_version, bet_type, combo) DO UPDATE SET
+                    probability = excluded.probability,
+                    fair_odds = excluded.fair_odds,
+                    value_score = excluded.value_score,
+                    rationale = excluded.rationale
+                """,
+                exotic_writes,
+            )
+
+    by_breed_summary: dict[str, Any] = {}
+    for b in breeds:
+        if oos_by_breed_groups[b]:
+            by_breed_summary[b] = {
+                "combined": _eval_race_probabilities(oos_by_breed_groups[b], oos_by_breed_comb[b]),
+                "pure": _eval_race_probabilities(oos_by_breed_groups[b], oos_by_breed_pure[b]),
+                "agf_baseline": _eval_race_probabilities(oos_by_breed_groups[b], oos_by_breed_agf[b]),
+            }
+
+    overall_comb = _eval_race_probabilities(oos_groups_all, oos_comb_all)
+    overall_pure = _eval_race_probabilities(oos_groups_all, oos_pure_all)
+    overall_agf = _eval_race_probabilities(oos_groups_all, oos_agf_all)
+
+    return {
+        "min_train_days": min_train_days,
+        "step_days": step_days,
+        "folds": fold_reports,
+        "by_breed": by_breed_summary,
+        "overall": overall_comb,
+        "overall_pure": overall_pure,
+        "overall_agf_baseline": overall_agf,
+        "oos_dates": sorted(oos_dates_seen),
+        "races_scored": races_scored,
+        "entries_scored": entries_scored,
     }

@@ -76,6 +76,7 @@ def test_mcp_server_stdio_handshake_and_tools(tmp_path: Path):
             "run_race_predictions",
             "generate_optimal_coupons",
             "evaluate_post_mortem",
+            "audit_historical_coupons",
             "query_historical_stats",
         }
         assert expected.issubset(tool_names)
@@ -95,6 +96,23 @@ def test_mcp_server_stdio_handshake_and_tools(tmp_path: Path):
         content_txt = call_resp["result"]["content"][0]["text"]
         parsed = json.loads(content_txt)
         assert parsed["status"] == "ok"
+
+        # 5. tools/call on audit_historical_coupons
+        _send_rpc(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {"name": "audit_historical_coupons", "arguments": {"write_markdown": False}},
+            },
+        )
+        audit_resp = _read_rpc(proc)
+        assert audit_resp.get("id") == 4
+        audit_parsed = json.loads(audit_resp["result"]["content"][0]["text"])
+        assert audit_parsed["status"] == "ok"
+        assert "tier_summary" in audit_parsed
+        assert "dominance_violations" in audit_parsed
     finally:
         proc.terminate()
         try:

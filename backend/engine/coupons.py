@@ -21,27 +21,104 @@ def compute_shannon_entropy(probs: list[float]) -> float:
     return h
 
 
-def _rank_runners_for_tier(runners: list[dict[str, Any]], tier: str) -> list[dict[str, Any]]:
-    """Order active runners according to coupon tier philosophy."""
-    active = [r for r in runners if not r["scratched"] and float(r["p_combined"]) > 0]
-    if tier == "EKONOMIK":
-        return sorted(active, key=lambda r: float(r["p_combined"]), reverse=True)
-    if tier == "DENGELI":
-        return sorted(
-            active,
-            key=lambda r: 0.82 * float(r["p_combined"]) + 0.18 * float(r["p_pure"]),
-            reverse=True,
-        )
-    # GENIS (Sürpriz Avcısı): reward positive-Edge value contenders alongside top probabilities
-    return sorted(
+def _active_runners(runners: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    active = [r for r in runners if not r.get("scratched") and float(r.get("p_combined") or 0.0) > 0.0]
+    if active:
+        return active
+    non_scratched = [r for r in runners if not r.get("scratched")]
+    return non_scratched if non_scratched else list(runners)
+
+
+def _dengeli_utility(runner: dict[str, Any]) -> float:
+    pc = float(runner.get("p_combined") or 0.0)
+    pp = float(runner.get("p_pure") if runner.get("p_pure") is not None else pc)
+    return 0.85 * pc + 0.15 * pp
+
+
+def _is_chaos_or_vulnerable_leg(active_by_prob: list[dict[str, Any]], entropy: float) -> bool:
+    if entropy >= 1.75:
+        return True
+    if not active_by_prob:
+        return False
+    top = active_by_prob[0]
+    top_p = float(top.get("p_combined") or 0.0)
+    top_edge = float(top.get("edge_pct") or 0.0)
+    return top_p < 0.28 or top_edge <= -10.0
+
+
+def _genis_utility(runner: dict[str, Any], is_chaos_or_vuln: bool) -> float:
+    pc = float(runner.get("p_combined") or 0.0)
+    pp = float(runner.get("p_pure") if runner.get("p_pure") is not None else pc)
+    edge = float(runner.get("edge_pct") or 0.0)
+    base = 0.75 * pc + 0.25 * pp
+    if edge >= 20.0 and pc >= 0.03:
+        mult = 1.45 if is_chaos_or_vuln else 1.20
+        return base * mult
+    return base
+
+
+def _rank_runners_for_tier(
+    runners: list[dict[str, Any]],
+    tier: str,
+    *,
+    base_selected: list[dict[str, Any]] | None = None,
+    entropy: float = 0.0,
+) -> list[dict[str, Any]]:
+    """Order active runners according to coupon tier philosophy while preserving any base subset first."""
+    active = _active_runners(runners)
+    by_prob = sorted(
         active,
         key=lambda r: (
-            0.65 * float(r["p_combined"])
-            + 0.35 * float(r["p_pure"])
-            + (0.045 if (r.get("edge_pct") or 0.0) >= 25.0 and float(r["p_combined"]) >= 0.06 else 0.0)
+            float(r.get("p_combined") or 0.0),
+            float(r.get("p_pure") if r.get("p_pure") is not None else (r.get("p_combined") or 0.0)),
+            -int(r["program_no"]),
         ),
         reverse=True,
     )
+    base_list = list(base_selected or [])
+    base_nos = {int(r["program_no"]) for r in base_list}
+    remaining = [r for r in by_prob if int(r["program_no"]) not in base_nos]
+
+    if tier == "EKONOMIK":
+        ordered_rem = remaining
+    elif tier == "DENGELI":
+        ordered_rem = sorted(
+            remaining,
+            key=lambda r: (
+                _dengeli_utility(r),
+                float(r.get("p_combined") or 0.0),
+                -int(r["program_no"]),
+            ),
+            reverse=True,
+        )
+    else:
+        chaos_or_vuln = _is_chaos_or_vulnerable_leg(by_prob, entropy)
+        ordered_rem = sorted(
+            remaining,
+            key=lambda r: (
+                _genis_utility(r, chaos_or_vuln),
+                float(r.get("p_combined") or 0.0),
+                -int(r["program_no"]),
+            ),
+            reverse=True,
+        )
+    return base_list + ordered_rem
+
+
+def _compute_banko_scores(
+    leg_runners: list[list[dict[str, Any]]],
+    leg_entropies: list[float],
+) -> list[tuple[float, float, int]]:
+    """Rank legs by Banko (TEK) suitability: high top-1 probability + low entropy + non-negative edge."""
+    scores: list[tuple[float, float, int]] = []
+    for idx, (lr, ent) in enumerate(zip(leg_runners, leg_entropies)):
+        ords = _rank_runners_for_tier(lr, "EKONOMIK")
+        top_p = float(ords[0]["p_combined"]) if ords else 0.0
+        top_edge = float(ords[0].get("edge_pct") or 0.0) if ords else 0.0
+        score = top_p * 2.2 - float(ent) * 0.35 + (0.12 if top_edge >= 10.0 else 0.0)
+        scores.append((score, top_p, idx))
+    scores.sort(key=lambda t: (t[0], t[1], -t[2]), reverse=True)
+    return scores
 
 
 def _optimize_six_leg_allocation(
@@ -51,100 +128,195 @@ def _optimize_six_leg_allocation(
     tier: str,
     budget_cap_tl: float,
     unit_cost_tl: float,
+    base_selected: list[list[dict[str, Any]]] | None = None,
+    banko_scores: list[tuple[float, float, int]] | None = None,
+    max_combos_override: int | None = None,
 ) -> tuple[list[list[dict[str, Any]]], int, float, float]:
-    """Exact discrete optimizer over 6 legs maximizing log hit probability subject to budget cap."""
-    max_combos = max(1, int(math.floor(budget_cap_tl / max(0.05, unit_cost_tl))))
-    # Precompute ordered runners & cumulative probabilities per leg
-    ordered = [_rank_runners_for_tier(lr, tier) for lr in leg_runners]
+    """Exact discrete optimizer over 6 legs enforcing nested subset expansion when base_selected is provided."""
+    max_combos = (
+        max(1, int(max_combos_override))
+        if max_combos_override is not None
+        else max(1, int(math.floor(budget_cap_tl / max(0.05, unit_cost_tl))))
+    )
+    scores = banko_scores if banko_scores is not None else _compute_banko_scores(leg_runners, leg_entropies)
 
-    # Identify best Banko (TEK) leg(s): lowest entropy + strong top-1 probability
-    banko_scores = []
-    for idx, (ords, ent) in enumerate(zip(ordered, leg_entropies)):
-        top_p = float(ords[0]["p_combined"]) if ords else 0.0
-        top_edge = float(ords[0].get("edge_pct") or 0.0) if ords else 0.0
-        # Penalize vulnerable public favorites (negative edge & high entropy)
-        score = top_p * 2.2 - ent * 0.35 + (0.12 if top_edge >= 10.0 else 0.0)
-        banko_scores.append((score, idx))
-    banko_scores.sort(reverse=True)
+    ordered: list[list[dict[str, Any]]] = []
+    chaos_flags: list[bool] = []
+    for idx, (lr, ent) in enumerate(zip(leg_runners, leg_entropies)):
+        base_r = base_selected[idx] if base_selected is not None else None
+        by_prob = _rank_runners_for_tier(lr, "EKONOMIK")
+        chaos_flags.append(_is_chaos_or_vulnerable_leg(by_prob, ent))
+        ordered.append(_rank_runners_for_tier(lr, tier, base_selected=base_r, entropy=ent))
+
+    # Minimum count per leg: 1 for EKONOMIK, len(base_selected[r]) for DENGELI / GENIS
+    k_mins = [
+        max(1, len(base_selected[i])) if base_selected is not None else 1
+        for i in range(6)
+    ]
 
     forced_teks: set[int] = set()
+    primary_tek = scores[0][2]
     if tier == "EKONOMIK":
-        forced_teks.add(banko_scores[0][1])
-        if len(banko_scores) > 1 and banko_scores[1][0] > 0.10:
-            forced_teks.add(banko_scores[1][1])
+        forced_teks.add(primary_tek)
+        if len(scores) > 1 and scores[1][0] > 0.10:
+            forced_teks.add(scores[1][2])
     elif tier == "DENGELI":
-        forced_teks.add(banko_scores[0][1])
+        # Keep >= 1 TEK leg in DENGELI (primary TEK is guaranteed size 1 in EKONOMIK)
+        if k_mins[primary_tek] == 1:
+            forced_teks.add(primary_tek)
+        else:
+            for _, _, idx in scores:
+                if k_mins[idx] == 1:
+                    forced_teks.add(idx)
+                    break
 
-    # Build candidate counts k_r for each leg
+    max_per_leg = 5 if tier == "EKONOMIK" else (6 if tier == "DENGELI" else 9)
     k_ranges: list[list[int]] = []
-    max_per_leg = 5 if tier == "EKONOMIK" else (6 if tier == "DENGELI" else 8)
     for idx, ords in enumerate(ordered):
         n_avail = max(1, len(ords))
+        lo = min(k_mins[idx], n_avail)
         if idx in forced_teks:
-            k_ranges.append([1])
+            k_ranges.append([lo])
         else:
-            hi = min(n_avail, max_per_leg)
-            k_ranges.append(list(range(1, hi + 1)))
+            hi = min(n_avail, max(max_per_leg, lo))
+            k_ranges.append(list(range(lo, hi + 1)))
 
-    # Precompute cumulative probability & payout utility per leg and k
+    # Precompute cumulative probability & tier-specific utility per leg and k
     cum_p: list[list[float]] = []
     cum_u: list[list[float]] = []
-    for ords in ordered:
-        cp = []
-        cu = []
+    for idx, ords in enumerate(ordered):
+        cp: list[float] = []
+        cu: list[float] = []
         acc_p = 0.0
         acc_u = 0.0
+        is_chaos = chaos_flags[idx]
         for r in ords:
-            pc = float(r["p_combined"])
-            pp = float(r["p_pure"])
+            pc = float(r.get("p_combined") or 0.0)
             acc_p += pc
-            bonus = 1.0 + (0.18 if tier == "GENIS" and (r.get("edge_pct") or 0.0) >= 20.0 else 0.0)
-            acc_u += (0.85 * pc + 0.15 * pp) * bonus
+            if tier == "EKONOMIK":
+                u_val = max(1e-9, pc)
+            elif tier == "DENGELI":
+                u_val = max(1e-9, _dengeli_utility(r))
+            else:
+                u_val = max(1e-9, _genis_utility(r, is_chaos))
+            acc_u += u_val
             cp.append(min(1.0, acc_p))
-            cu.append(min(1.5, acc_u))
+            cu.append(acc_u)
         cum_p.append(cp or [1.0])
         cum_u.append(cu or [1.0])
 
-    # Fast exact search over 6 legs with branch-and-bound pruning
-    best_obj = -1e18
-    best_ks = [1, 1, 1, 1, 1, 1]
-    best_hit_p = 0.0
-
-    # Precompute suffix minimum possible k product (always 1) and suffix max log utility
-    max_leg_u = [math.log(max(1e-9, cum_u[i][kr[-1] - 1])) for i, kr in enumerate(k_ranges)]
-    suffix_max_u = [0.0] * 7
+    # Suffix minimum combination product (critical when k_min > 1) and suffix max log objective
+    suffix_min_k = [1] * 7
+    suffix_max_obj = [0.0] * 7
     for i in range(5, -1, -1):
-        suffix_max_u[i] = suffix_max_u[i + 1] + max_leg_u[i]
+        suffix_min_k[i] = suffix_min_k[i + 1] * k_ranges[i][0]
+        max_k = k_ranges[i][-1]
+        if tier == "EKONOMIK":
+            best_leg_obj = math.log(max(1e-9, cum_p[i][max_k - 1])) + 1e-4 * math.log(max(1e-9, cum_u[i][max_k - 1]))
+        else:
+            best_leg_obj = math.log(max(1e-9, cum_u[i][max_k - 1]))
+        suffix_max_obj[i] = suffix_max_obj[i + 1] + best_leg_obj
 
-    current_ks = [1] * 6
+    # Fallback baseline is always the minimum feasible selection (which equals base_selected when nested)
+    best_ks = [kr[0] for kr in k_ranges]
+    best_obj = -1e18
+    best_prod = suffix_min_k[0]
+    best_hit_p = 1.0
+    for i in range(6):
+        best_hit_p *= cum_p[i][best_ks[i] - 1]
 
-    def _dfs(leg_idx: int, prod_k: int, log_u: float, log_p: float) -> None:
-        nonlocal best_obj, best_ks, best_hit_p
+    # Explore k in descending order so high-objective feasible solutions tighten pruning early
+    k_ranges_desc = [list(reversed(kr)) for kr in k_ranges]
+    current_ks = best_ks.copy()
+
+    def _dfs(leg_idx: int, prod_k: int, obj_acc: float, log_p: float) -> None:
+        nonlocal best_obj, best_ks, best_hit_p, best_prod
         if leg_idx == 6:
-            if log_u > best_obj:
-                best_obj = log_u
+            if obj_acc > best_obj + 1e-12 or (abs(obj_acc - best_obj) <= 1e-12 and prod_k < best_prod):
+                best_obj = obj_acc
+                best_prod = prod_k
                 best_ks = current_ks.copy()
                 best_hit_p = math.exp(log_p)
             return
-        if log_u + suffix_max_u[leg_idx] <= best_obj:
+        if obj_acc + suffix_max_obj[leg_idx] < best_obj - 1e-12:
             return
-        for k in k_ranges[leg_idx]:
+        min_rest = suffix_min_k[leg_idx + 1]
+        for k in k_ranges_desc[leg_idx]:
             new_prod = prod_k * k
-            if new_prod > max_combos:
-                break
+            if new_prod * min_rest > max_combos:
+                continue
             current_ks[leg_idx] = k
-            u_val = math.log(max(1e-9, cum_u[leg_idx][k - 1]))
-            p_val = math.log(max(1e-9, cum_p[leg_idx][k - 1]))
-            _dfs(leg_idx + 1, new_prod, log_u + u_val, log_p + p_val)
+            p_log = math.log(max(1e-9, cum_p[leg_idx][k - 1]))
+            u_log = math.log(max(1e-9, cum_u[leg_idx][k - 1]))
+            leg_obj = (p_log + 1e-4 * u_log) if tier == "EKONOMIK" else u_log
+            _dfs(leg_idx + 1, new_prod, obj_acc + leg_obj, log_p + p_log)
 
-    _dfs(0, 1, 0.0, 0.0)
+    if suffix_min_k[0] <= max_combos:
+        _dfs(0, 1, 0.0, 0.0)
 
     selected_legs = [ordered[i][: best_ks[i]] for i in range(6)]
     total_combos = 1
     for k in best_ks:
         total_combos *= k
     total_cost = round(total_combos * unit_cost_tl, 2)
-    return selected_legs, total_combos, total_cost, round(best_hit_p, 5)
+    return selected_legs, total_combos, total_cost, round(min(1.0, best_hit_p), 5)
+
+
+def optimize_nested_three_tiers(
+    leg_runners: list[list[dict[str, Any]]],
+    leg_entropies: list[float],
+    *,
+    budgets: dict[str, float],
+    unit_cost_tl: float,
+) -> dict[str, tuple[list[list[dict[str, Any]]], int, float, float]]:
+    """Build strictly nested 3-tier 6'lı allocations: S_r(EKONOMIK) ⊆ S_r(DENGELI) ⊆ S_r(GENIS) for r=1..6."""
+    unit = max(0.05, float(unit_cost_tl))
+    cap_eko = float(budgets["EKONOMIK"])
+    cap_den = float(budgets["DENGELI"])
+    cap_gen = float(budgets["GENIS"])
+
+    # Enforce monotonic combination caps so both budget caps and strict subset nesting hold even for inverted inputs
+    max_combos_gen = max(1, int(math.floor(cap_gen / unit)))
+    max_combos_den = min(max_combos_gen, max(1, int(math.floor(cap_den / unit))))
+    max_combos_eko = min(max_combos_den, max(1, int(math.floor(cap_eko / unit))))
+
+    scores = _compute_banko_scores(leg_runners, leg_entropies)
+
+    eko_res = _optimize_six_leg_allocation(
+        leg_runners,
+        leg_entropies,
+        tier="EKONOMIK",
+        budget_cap_tl=cap_eko,
+        unit_cost_tl=unit_cost_tl,
+        base_selected=None,
+        banko_scores=scores,
+        max_combos_override=max_combos_eko,
+    )
+    den_res = _optimize_six_leg_allocation(
+        leg_runners,
+        leg_entropies,
+        tier="DENGELI",
+        budget_cap_tl=cap_den,
+        unit_cost_tl=unit_cost_tl,
+        base_selected=eko_res[0],
+        banko_scores=scores,
+        max_combos_override=max_combos_den,
+    )
+    gen_res = _optimize_six_leg_allocation(
+        leg_runners,
+        leg_entropies,
+        tier="GENIS",
+        budget_cap_tl=cap_gen,
+        unit_cost_tl=unit_cost_tl,
+        base_selected=den_res[0],
+        banko_scores=scores,
+        max_combos_override=max_combos_gen,
+    )
+    return {
+        "EKONOMIK": eko_res,
+        "DENGELI": den_res,
+        "GENIS": gen_res,
+    }
 
 
 def _fetch_latest_predictions_for_track_day(
@@ -240,15 +412,16 @@ def generate_coupons_for_date(
                     for lr in leg_runners
                 ]
 
+                nested_tiers = optimize_nested_three_tiers(
+                    leg_runners,
+                    leg_entropies,
+                    budgets=caps,
+                    unit_cost_tl=unit_cost_tl,
+                )
+
                 for tier in ("EKONOMIK", "DENGELI", "GENIS"):
                     cap = float(caps[tier])
-                    sel_legs, combos, cost_tl, hit_p = _optimize_six_leg_allocation(
-                        leg_runners,
-                        leg_entropies,
-                        tier=tier,
-                        budget_cap_tl=cap,
-                        unit_cost_tl=unit_cost_tl,
-                    )
+                    sel_legs, combos, cost_tl, hit_p = nested_tiers[tier]
                     legs_payload = []
                     rationale_lines = [
                         f"### {track_name} — {tier} 6'lı Ganyan Kurgusu ({combos} kombinasyon · {cost_tl:.2f} TL)",

@@ -231,3 +231,288 @@ def test_db_upsert_csv_import_and_duckdb_analytics(tmp_path: Path):
     assert len(stats) == 2
     overview = get_analytics_overview(db_path=db_file, parquet_path=pq_file)
     assert overview["summary"]["races"] == 2
+
+
+SAMPLE_EKURI_DUAL_AGF_PROGRAM_HTML = """
+<div class="races-panes">
+  <div>
+    <div class="race-details">
+      <h3 class="race-no">4. Koşu : 16:00</h3>
+      <h3 class="race-config">Şartlı 4 / 3 ve Yukarı İngilizler, 1400m Çim Normal 1.) 420.000 TL</h3>
+    </div>
+    <table class="tablesorter">
+      <tbody>
+        <tr>
+          <td class="gunluk-GunlukYarisProgrami-SiraId">1</td>
+          <td class="gunluk-GunlukYarisProgrami-AtAdi">
+            <a href="?QueryParameter_AtId=200001">GOLDEN ARROW(1)</a>
+            <span class="ekuri-icon ekuri-1" title="1. Eküri">1</span>
+            <sup>KGKapalı gözlük takılacağını ifade eder.</sup>
+          </td>
+          <td class="gunluk-GunlukYarisProgrami-Yas">4y d e</td>
+          <td class="gunluk-GunlukYarisProgrami-Baba">TOROK (IRE) - STAR LADY / LUXOR</td>
+          <td class="gunluk-GunlukYarisProgrami-Kilo">58</td>
+          <td class="gunluk-GunlukYarisProgrami-JokeAdi"><a href="#">H.KARATAŞ</a></td>
+          <td class="gunluk-GunlukYarisProgrami-SahipAdi"><a href="#">E.YILMAZ</a></td>
+          <td class="gunluk-GunlukYarisProgrami-AntronorAdi"><a href="#">M.DEMİR</a></td>
+          <td class="gunluk-GunlukYarisProgrami-StartId">3</td>
+          <td class="gunluk-GunlukYarisProgrami-Hc">72</td>
+          <td class="gunluk-GunlukYarisProgrami-Son6Yaris">112314</td>
+          <td class="gunluk-GunlukYarisProgrami-KGS">21</td>
+          <td class="gunluk-GunlukYarisProgrami-s20">18</td>
+          <td class="gunluk-GunlukYarisProgrami-DERECE">1.22.40</td>
+          <td class="gunluk-GunlukYarisProgrami-Gny">2,30</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%34,5(1)</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%29,0(2)</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisProgrami-SiraId">2</td>
+          <td class="gunluk-GunlukYarisProgrami-AtAdi">
+            <a href="?QueryParameter_AtId=200002">SILVER ARROW(2)</a>
+            <img src="/static/img/ekuri_1.png" alt="Eküri 1" />
+          </td>
+          <td class="gunluk-GunlukYarisProgrami-Yas">4y k e</td>
+          <td class="gunluk-GunlukYarisProgrami-Baba">TOROK (IRE) - MOON LADY / LUXOR</td>
+          <td class="gunluk-GunlukYarisProgrami-Kilo">57,5</td>
+          <td class="gunluk-GunlukYarisProgrami-JokeAdi"><a href="#">G.KOCAKAYA</a></td>
+          <td class="gunluk-GunlukYarisProgrami-SahipAdi"><a href="#">E.YILMAZ</a></td>
+          <td class="gunluk-GunlukYarisProgrami-AntronorAdi"><a href="#">M.DEMİR</a></td>
+          <td class="gunluk-GunlukYarisProgrami-StartId">7</td>
+          <td class="gunluk-GunlukYarisProgrami-Hc">66</td>
+          <td class="gunluk-GunlukYarisProgrami-Son6Yaris">243215</td>
+          <td class="gunluk-GunlukYarisProgrami-KGS">16</td>
+          <td class="gunluk-GunlukYarisProgrami-s20">15</td>
+          <td class="gunluk-GunlukYarisProgrami-DERECE">1.23.10</td>
+          <td class="gunluk-GunlukYarisProgrami-Gny">4,50</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%18,2(3)</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%21,4(3)</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisProgrami-SiraId">3</td>
+          <td class="gunluk-GunlukYarisProgrami-AtAdi">
+            <a href="?QueryParameter_AtId=200003">RED STORM(3)</a>
+            <sup>2Eküri atı ifade eder.</sup>
+            <sup>DBDil bağı takılacağını ifade eder.</sup>
+          </td>
+          <td class="gunluk-GunlukYarisProgrami-Yas">5y a e</td>
+          <td class="gunluk-GunlukYarisProgrami-Baba">VICTORY GALLOP (CAN) - STORM QUEEN</td>
+          <td class="gunluk-GunlukYarisProgrami-Kilo">59</td>
+          <td class="gunluk-GunlukYarisProgrami-JokeAdi"><a href="#">A.SÖZEN</a></td>
+          <td class="gunluk-GunlukYarisProgrami-SahipAdi"><a href="#">K.ARSLAN</a></td>
+          <td class="gunluk-GunlukYarisProgrami-AntronorAdi"><a href="#">T.KAYA</a></td>
+          <td class="gunluk-GunlukYarisProgrami-StartId">10</td>
+          <td class="gunluk-GunlukYarisProgrami-Hc">68</td>
+          <td class="gunluk-GunlukYarisProgrami-Son6Yaris">312241</td>
+          <td class="gunluk-GunlukYarisProgrami-KGS">25</td>
+          <td class="gunluk-GunlukYarisProgrami-s20">17</td>
+          <td class="gunluk-GunlukYarisProgrami-DERECE">1.22.90</td>
+          <td class="gunluk-GunlukYarisProgrami-Gny">6,10</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%12,0(4)</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%14,5(4)</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisProgrami-SiraId">4</td>
+          <td class="gunluk-GunlukYarisProgrami-AtAdi">
+            <a href="?QueryParameter_AtId=200004">LONE RANGER(4)</a>
+          </td>
+          <td class="gunluk-GunlukYarisProgrami-Yas">3y d e</td>
+          <td class="gunluk-GunlukYarisProgrami-Baba">NATIVE KHAN - NIGHT SONG</td>
+          <td class="gunluk-GunlukYarisProgrami-Kilo">55</td>
+          <td class="gunluk-GunlukYarisProgrami-JokeAdi"><a href="#">M.KAYA</a></td>
+          <td class="gunluk-GunlukYarisProgrami-SahipAdi"><a href="#">S.AK</a></td>
+          <td class="gunluk-GunlukYarisProgrami-AntronorAdi"><a href="#">B.CAN</a></td>
+          <td class="gunluk-GunlukYarisProgrami-StartId">5</td>
+          <td class="gunluk-GunlukYarisProgrami-Hc">60</td>
+          <td class="gunluk-GunlukYarisProgrami-Son6Yaris">543216</td>
+          <td class="gunluk-GunlukYarisProgrami-KGS">30</td>
+          <td class="gunluk-GunlukYarisProgrami-s20">12</td>
+          <td class="gunluk-GunlukYarisProgrami-DERECE">1.24.05</td>
+          <td class="gunluk-GunlukYarisProgrami-Gny">11,40</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%6,5(5)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+"""
+
+SAMPLE_EKURI_DUAL_AGF_RESULTS_HTML = """
+<div class="races-panes">
+  <div>
+    <div class="race-details">
+      <h3 class="race-no">4. Koşu : 16:00</h3>
+      <h3 class="race-config">Şartlı 4 / 3 ve Yukarı İngilizler, 1400m Çim Normal</h3>
+    </div>
+    <div class="bsinfo-Son800">Son 800 : 0.47.60</div>
+    <table class="tablesorter">
+      <tbody>
+        <tr>
+          <td class="gunluk-GunlukYarisSonuclari-SONUCNO">1</td>
+          <td class="gunluk-GunlukYarisSonuclari-AtAdi3">
+            <a href="?QueryParameter_AtId=200001">(1)GOLDEN ARROW</a>
+            <span class="ekuri1" title="1. Eküri">1</span>
+            <sup>KGKapalı gözlük takılacağını ifade eder.</sup>
+          </td>
+          <td class="gunluk-GunlukYarisSonuclari-Yas">4y d e</td>
+          <td class="gunluk-GunlukYarisSonuclari-Baba">TOROK (IRE) - STAR LADY / LUXOR</td>
+          <td class="gunluk-GunlukYarisSonuclari-Kilo">58</td>
+          <td class="gunluk-GunlukYarisSonuclari-JokeAdi"><a href="#">H.KARATAŞ</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-SahipAdi"><a href="#">E.YILMAZ</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-AntronorAdi"><a href="#">M.DEMİR</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Derece">1.22.15</td>
+          <td class="gunluk-GunlukYarisSonuclari-Gny">2,40</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%35,0(1)</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%31,2(1)</td>
+          <td class="gunluk-GunlukYarisSonuclari-StartId">3</td>
+          <td class="gunluk-GunlukYarisSonuclari-Fark">1,5 Boy</td>
+          <td class="gunluk-GunlukYarisSonuclari-Hc">72</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisSonuclari-SONUCNO">2</td>
+          <td class="gunluk-GunlukYarisSonuclari-AtAdi3">
+            <a href="?QueryParameter_AtId=200002">(2)SILVER ARROW</a>
+            <img src="/Content/img/ekuri_1.gif" alt="Eküri" />
+          </td>
+          <td class="gunluk-GunlukYarisSonuclari-Yas">4y k e</td>
+          <td class="gunluk-GunlukYarisSonuclari-Baba">TOROK (IRE) - MOON LADY / LUXOR</td>
+          <td class="gunluk-GunlukYarisSonuclari-Kilo">57,5</td>
+          <td class="gunluk-GunlukYarisSonuclari-JokeAdi"><a href="#">G.KOCAKAYA</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-SahipAdi"><a href="#">E.YILMAZ</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-AntronorAdi"><a href="#">M.DEMİR</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Derece">1.22.40</td>
+          <td class="gunluk-GunlukYarisSonuclari-Gny">4,60</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%18,5(3)</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%22,0(2)</td>
+          <td class="gunluk-GunlukYarisSonuclari-StartId">7</td>
+          <td class="gunluk-GunlukYarisSonuclari-Fark">Burun</td>
+          <td class="gunluk-GunlukYarisSonuclari-Hc">66</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisSonuclari-SONUCNO">3</td>
+          <td class="gunluk-GunlukYarisSonuclari-AtAdi3">
+            <a href="?QueryParameter_AtId=200003">(3)RED STORM</a>
+            <sup>Eküri 2</sup>
+          </td>
+          <td class="gunluk-GunlukYarisSonuclari-Yas">5y a e</td>
+          <td class="gunluk-GunlukYarisSonuclari-Baba">VICTORY GALLOP (CAN) - STORM QUEEN</td>
+          <td class="gunluk-GunlukYarisSonuclari-Kilo">59</td>
+          <td class="gunluk-GunlukYarisSonuclari-JokeAdi"><a href="#">A.SÖZEN</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-SahipAdi"><a href="#">K.ARSLAN</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-AntronorAdi"><a href="#">T.KAYA</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Derece">1.22.42</td>
+          <td class="gunluk-GunlukYarisSonuclari-Gny">6,30</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%11,8(4)</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%13,9(4)</td>
+          <td class="gunluk-GunlukYarisSonuclari-StartId">10</td>
+          <td class="gunluk-GunlukYarisSonuclari-Fark">Baş</td>
+          <td class="gunluk-GunlukYarisSonuclari-Hc">68</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisSonuclari-SONUCNO">0</td>
+          <td class="gunluk-GunlukYarisSonuclari-AtAdi3"><a href="?QueryParameter_AtId=200004">(4)LONE RANGER</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Yas">3y d e</td>
+          <td class="gunluk-GunlukYarisSonuclari-Baba">NATIVE KHAN - NIGHT SONG</td>
+          <td class="gunluk-GunlukYarisSonuclari-Kilo">55</td>
+          <td class="gunluk-GunlukYarisSonuclari-JokeAdi"><a href="#">M.KAYA</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-SahipAdi"><a href="#">S.AK</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-AntronorAdi"><a href="#">B.CAN</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Derece">Koşmaz</td>
+          <td class="gunluk-GunlukYarisSonuclari-Gny">-</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%6,5(5)</td>
+          <td class="gunluk-GunlukYarisSonuclari-StartId">5</td>
+          <td class="gunluk-GunlukYarisSonuclari-Fark">-</td>
+          <td class="gunluk-GunlukYarisSonuclari-Hc">60</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+"""
+
+
+def test_tjk_parser_ekuri_dual_agf_and_margin(tmp_path: Path):
+    prog_cards = parse_city_html(
+        SAMPLE_EKURI_DUAL_AGF_PROGRAM_HTML,
+        race_date="2026-12-29",
+        sehir_id=3,
+        is_results=False,
+    )
+    assert len(prog_cards) == 1
+    pe = prog_cards[0]["entries"]
+    assert len(pe) == 4
+
+    # Program eküri badges: span, img, sup, and none
+    assert pe[0]["ekuri_group"] == "1"
+    assert pe[0]["equipment"] == "KG"
+    assert pe[0]["agf_pct_1"] == 34.5 and pe[0]["agf_rank_1"] == 1
+    assert pe[0]["agf_pct_2"] == 29.0 and pe[0]["agf_rank_2"] == 2
+
+    assert pe[1]["ekuri_group"] == "1"
+    assert pe[1]["agf_pct_1"] == 18.2 and pe[1]["agf_rank_1"] == 3
+    assert pe[1]["agf_pct_2"] == 21.4 and pe[1]["agf_rank_2"] == 3
+
+    assert pe[2]["ekuri_group"] == "2"
+    assert pe[2]["equipment"] == "DB"  # Eküri <sup> must not leak into equipment
+    assert pe[2]["agf_pct_2"] == 14.5 and pe[2]["agf_rank_2"] == 4
+
+    assert pe[3]["ekuri_group"] is None
+    assert pe[3]["agf_pct_1"] == 6.5 and pe[3]["agf_rank_1"] == 5
+    assert pe[3]["agf_pct_2"] is None and pe[3]["agf_rank_2"] is None
+
+    res_cards = parse_city_html(
+        SAMPLE_EKURI_DUAL_AGF_RESULTS_HTML,
+        race_date="2026-12-29",
+        sehir_id=3,
+        is_results=True,
+    )
+    assert len(res_cards) == 1
+    re_list = res_cards[0]["entries"]
+    assert len(re_list) == 4
+
+    assert re_list[0]["ekuri_group"] == "1"
+    assert re_list[0]["agf_pct_1"] == 35.0 and re_list[0]["agf_rank_1"] == 1
+    assert re_list[0]["agf_pct_2"] == 31.2 and re_list[0]["agf_rank_2"] == 1
+    assert re_list[0]["margin_str"] == "1,5 Boy"
+
+    assert re_list[1]["ekuri_group"] == "1"
+    assert re_list[1]["agf_pct_2"] == 22.0 and re_list[1]["agf_rank_2"] == 2
+    assert re_list[1]["margin_str"] == "Burun"
+
+    assert re_list[2]["ekuri_group"] == "2"
+    assert re_list[2]["margin_str"] == "Baş"
+
+    assert re_list[3]["scratched"] is True
+    assert re_list[3]["ekuri_group"] is None
+    assert re_list[3]["margin_str"] is None
+
+    # End-to-end persistence in SQLite using tmp_path
+    db_file = tmp_path / "ekuri_dual_agf.sqlite"
+    init_db(db_file)
+    import_tjk_html(
+        SAMPLE_EKURI_DUAL_AGF_PROGRAM_HTML,
+        race_date="2026-12-29",
+        track_name="İstanbul",
+        is_results=False,
+        db_path=db_file,
+    )
+    import_tjk_html(
+        SAMPLE_EKURI_DUAL_AGF_RESULTS_HTML,
+        race_date="2026-12-29",
+        track_name="İstanbul",
+        is_results=True,
+        db_path=db_file,
+    )
+    with db_session(db_file) as conn:
+        db_rows = {
+            int(r["program_no"]): dict(r)
+            for r in conn.execute("SELECT program_no, ekuri_group, agf_pct_2, agf_rank_2, margin_str FROM race_entries").fetchall()
+        }
+    assert db_rows[1]["ekuri_group"] == "1"
+    assert db_rows[1]["agf_pct_2"] == 31.2
+    assert db_rows[1]["agf_rank_2"] == 1
+    assert db_rows[1]["margin_str"] == "1,5 Boy"
+    assert db_rows[2]["ekuri_group"] == "1"
+    assert db_rows[2]["margin_str"] == "Burun"
+    assert db_rows[3]["ekuri_group"] == "2"
+    assert db_rows[3]["margin_str"] == "Baş"
+    assert db_rows[4]["margin_str"] is None

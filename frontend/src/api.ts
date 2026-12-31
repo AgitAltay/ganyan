@@ -1,4 +1,12 @@
-import type { AltiliLock, CouponRecord, DateItem, HealthData, ProgramResponse } from './types';
+import type {
+  AltiliLock,
+  CouponAuditResponse,
+  CouponRecord,
+  DateItem,
+  HealthData,
+  ProgramResponse,
+  WinningFactorsResponse,
+} from './types';
 import { recalculateCouponsClientSide } from './couponOptimizer';
 
 let staticModeResolved: boolean | null = null;
@@ -47,6 +55,13 @@ async function getStaticDay(raceDate: string): Promise<any> {
     dayCache[raceDate] = await fetchJson<any>(`./static_data/days/${raceDate}.json`);
   }
   return dayCache[raceDate];
+}
+
+async function getAnalyticsBundle(): Promise<any> {
+  if (!analyticsCache) {
+    analyticsCache = await fetchJson<any>('./static_data/analytics.json');
+  }
+  return analyticsCache;
 }
 
 export const api = {
@@ -142,17 +157,40 @@ export const api = {
 
   getAnalyticsOverview: async (filters: Record<string, string>) => {
     if (await ensureMode()) {
-      if (!analyticsCache) {
-        analyticsCache = await fetchJson<any>('./static_data/analytics.json');
-      }
+      const bundle = await getAnalyticsBundle();
       const key = `${filters.breed || 'ALL'}|${filters.surface || 'ALL'}`;
-      return analyticsCache.slices?.[key] || analyticsCache.slices?.['ALL|ALL'];
+      return bundle.slices?.[key] || bundle.slices?.['ALL|ALL'];
     }
     const qs = new URLSearchParams();
     Object.entries(filters).forEach(([k, v]) => {
       if (v && v !== 'ALL') qs.set(k, v);
     });
     return fetchJson<any>(`/api/analytics/overview?${qs.toString()}`);
+  },
+
+  getCouponAudit: async (params?: {
+    tier?: string;
+    date_from?: string;
+    date_to?: string;
+  }): Promise<CouponAuditResponse> => {
+    if (await ensureMode()) {
+      const bundle = await getAnalyticsBundle();
+      return bundle.coupon_audit as CouponAuditResponse;
+    }
+    const qs = new URLSearchParams();
+    if (params?.tier) qs.set('tier', params.tier);
+    if (params?.date_from) qs.set('date_from', params.date_from);
+    if (params?.date_to) qs.set('date_to', params.date_to);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return fetchJson<CouponAuditResponse>(`/api/coupons/audit${suffix}`);
+  },
+
+  getWinningFactors: async (): Promise<WinningFactorsResponse> => {
+    if (await ensureMode()) {
+      const bundle = await getAnalyticsBundle();
+      return bundle.winning_factors as WinningFactorsResponse;
+    }
+    return fetchJson<WinningFactorsResponse>('/api/learning/winning-factors');
   },
 
   getLearningDashboard: async () => {

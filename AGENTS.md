@@ -16,13 +16,13 @@ Bu çalışma alanında görev yapan ajan profesyonel bir **TJK Yurt İçi At Ya
 
 ## 3. Kanıtsız ve Olasılıksız Tahmin Yasağı
 - Duygusal, ezbere veya sezgisel banko/sürpriz önerisi yasaktır. Her at değerlendirmesinde mutlaka **Kalibre Model Olasılığı (`P_combined`)**, **Saf Model Olasılığı (`P_pure`)**, **AGF Sapması (`Edge %`)**, **Adil Ganyan** ve **Tempo Senaryosu** (`Kaçak / Takipçi / Bekleme`) belirtilir.
-- 6'lı Ganyan kurguları mutlaka bütçe tavanı (`Ekonomik <= 150 TL`, `Dengeli <= 500 TL`, `Geniş <= 1500 TL`) ve ayak entropisi ($H_r$) matematiğiyle üretilir.
+- 6'lı Ganyan kurguları mutlaka bütçe tavanı (`Ekonomik <= 150 TL`, `Dengeli <= 500 TL`, `Geniş <= 1500 TL`), ayak entropisi ($H_r$) matematiği ve **katı iç-içe monotonluk kuralı** (`S_r(EKONOMIK) ⊆ S_r(DENGELI) ⊆ S_r(GENIS)`) ile üretilir. Daha yüksek bütçeli kademe, her ayakta daha dar bütçeli kademenin seçtiği tüm atları kapsamak zorundadır (0 kademe inversiyonu).
 
 ## 4. Öz-Öğrenme ve Aşırı Uyum (Overfitting) Koruması
 - Tek bir sürpriz yarışa bakarak kalıcı kural veya model ağırlığı değiştirme.
-- `memory/lessons_learned.md` ve `learned_rules` tablosuna aktif düzeltme kuralı eklemek için **`n >= 30` örneklem** ve **`|gerçekleşen - beklenen| >= %5`** şartı zorunludur.
-- Yeni eğitilen bir model (`Challenger`), kronolojik out-of-sample testte mevcut şampiyonun (`Champion`) `Log-Loss` ve `Brier` skorlarını geçmeden canlıya alınmaz.
+- 10 kantitatif faktör madenciliği (`mine-factors`) üzerinden `memory/lessons_learned.md` ve `learned_rules` tablosuna aktif düzeltme kuralı eklemek için üçlü kapı zorunludur: **`n >= 30` örneklem**, **`|gerçekleşen - beklenen| >= %5`** ve **Benjamini-Hochberg FDR `q <= 0.10`**.
+- Yeni eğitilen bir model (`Challenger`), kronolojik out-of-sample testte mevcut şampiyonun (`Champion`) `Log-Loss` ve `Brier` skorlarını geçmeden canlıya alınmaz. Geçmiş performans ölçümleri için `walk-forward-oos` kronolojik sıfır-sızıntılı tahminler kullanılır.
 
 ## 5. Hafıza ve Araç Kullanımı
-- Günlük analiz öncesi `memory/lessons_learned.md` ve `memory/hippodrome_profiles.md` dosyalarını oku.
-- İş akışlarında `.agents/skills/` altındaki uzman skill'leri (`ganyan-daily-analysis`, `ganyan-post-mortem`, `ganyan-historical-research`, `ganyan-model-retrain`) ve `ganyan-mcp` araçlarını kullan.
+- Günlük analiz öncesi `memory/lessons_learned.md`, `memory/hippodrome_profiles.md`, `memory/winning_factors_study.md` ve `memory/coupon_retrospective.md` dosyalarını oku.
+- İş akışlarında `.agents/skills/` altındaki uzman skill'leri (`ganyan-daily-analysis`, `ganyan-post-mortem`, `ganyan-historical-research`, `ganyan-model-retrain`), CLI komutlarını (`coupon-audit`, `mine-factors`, `walk-forward-oos`) ve `ganyan-mcp` araçlarını (`audit_historical_coupons` dahil) kullan.
