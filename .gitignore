@@ -1,0 +1,29 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Data & runtime artifacts (keep out of VCS & reduce OneDrive churn)
+data/ganyan.sqlite
+data/ganyan.sqlite-wal
+data/ganyan.sqlite-shm
+data/raw_cache/
+data/analytics/
+data/models/
+*.duckdb
+*.duckdb.wal
+
+# Frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+
+# Logs & env
+.env
+*.log
+cloud_state/
