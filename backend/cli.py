@@ -88,7 +88,19 @@ def _run_daily_pipeline(target_d: str, *, send_telegram: bool = False, actor: st
 
     with db_session() as conn:
         cnt = conn.execute("SELECT COUNT(*) FROM races WHERE race_date = ?", (target_d,)).fetchone()[0]
-    effective_date = target_d if cnt > 0 else _latest_date_in_db()
+    if cnt == 0:
+        return {
+            "status": "no_races_for_target_date",
+            "sync": sync_info,
+            "requested_date": target_d,
+            "effective_date": target_d,
+            "actor": actor,
+            "races_found": 0,
+            "predictions": {"races_scored": 0, "entries_scored": 0},
+            "coupons": [],
+            "telegram": {"sent": False, "reason": f"{target_d} bülteni henüz çekilemedi ({sync_info.get('status')})."},
+        }
+    effective_date = target_d
     pred = predict_dates([effective_date])
     coupons = generate_coupons_for_date(effective_date, lock_phase="MORNING_DRAFT")
     record_morning_draft_locks(effective_date)
@@ -134,7 +146,17 @@ def _run_evening_pipeline(target_d: str, *, send_telegram: bool = False, actor: 
         cnt = conn.execute(
             "SELECT COUNT(*) FROM races WHERE race_date = ? AND status = 'completed'", (target_d,)
         ).fetchone()[0]
-    effective_date = target_d if cnt > 0 else _latest_date_in_db(status="completed")
+    if cnt == 0:
+        return {
+            "status": "no_completed_races_for_target_date",
+            "sync": sync_info,
+            "requested_date": target_d,
+            "effective_date": target_d,
+            "actor": actor,
+            "reports": [],
+            "telegram": {"sent": False, "reason": f"{target_d} tamamlanmış sonuç henüz yok ({sync_info.get('status')})."},
+        }
+    effective_date = target_d
     reports = settle_and_evaluate_date(effective_date, sync_memory=True)
     rules_info = discover_and_sync_learned_rules()
     record_ledger(
@@ -402,14 +424,25 @@ def main(argv: list[str] | None = None) -> int:
             with db_session() as conn:
                 has_today = conn.execute("SELECT COUNT(*) FROM races WHERE race_date = ?", (today_str,)).fetchone()[0]
             if has_today == 0:
-                out["morning_catchup"] = _run_daily_pipeline(today_str, send_telegram=False, actor="CLOUD_ENGINE")
-            eff_d = today_str if has_today > 0 else _latest_date_in_db()
-            out["result"] = run_prelock_refresh(
-                eff_d,
-                force_all=(mode == "prelock_force"),
-                send_telegram=True,
-                actor="CLOUD_ENGINE",
-            )
+                out["morning_catchup"] = _run_daily_pipeline(today_str, send_telegram=True, actor="CLOUD_ENGINE")
+                with db_session() as conn:
+                    has_today = conn.execute(
+                        "SELECT COUNT(*) FROM races WHERE race_date = ?", (today_str,)
+                    ).fetchone()[0]
+            if has_today == 0:
+                out["result"] = {
+                    "race_date": today_str,
+                    "triggered": False,
+                    "reason": "no_races_for_today",
+                    "locks": [],
+                }
+            else:
+                out["result"] = run_prelock_refresh(
+                    today_str,
+                    force_all=(mode == "prelock_force"),
+                    send_telegram=True,
+                    actor="CLOUD_ENGINE",
+                )
         elif mode == "evening":
             out["result"] = _run_evening_pipeline(today_str, send_telegram=True, actor="CLOUD_ENGINE")
 

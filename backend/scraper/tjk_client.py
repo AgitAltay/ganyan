@@ -194,6 +194,9 @@ class TjkClient:
         if only_sehir_id is not None:
             tracks = [(sid, name) for sid, name in tracks if sid == only_sehir_id]
 
+        ist_today = datetime.now(timezone(timedelta(hours=3))).date()
+        era = "today" if race_date == ist_today else ("past" if race_date < ist_today else "future")
+
         all_cards: list[dict[str, Any]] = []
         for sid, track_name in tracks:
             city_cache = self._cache_file(kind, race_date, f"sehir_{sid}")
@@ -204,6 +207,10 @@ class TjkClient:
                     "SehirId": str(sid),
                     "QueryParameter_Tarih": tjk_date,
                     "SehirAdi": track_name,
+                    "Era": era,
+                },
+                extra_headers={
+                    "Referer": f"{TJK_BASE_URL}{page_url}?QueryParameter_Tarih={tjk_date}&Era={era}",
                 },
                 cache_file=city_cache,
                 use_cache=not force_refresh,

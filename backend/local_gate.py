@@ -30,6 +30,7 @@ from backend.config import DB_PATH
 from backend.db.schema import db_session, init_db
 from backend.engine.prelock import find_due_altili_windows, istanbul_now
 from backend.hybrid_sync import get_ledger_entry, hybrid_cloud_pull
+from backend.scraper.tjk_client import check_cooldown
 
 VENV_PYTHON = str(BASE_DIR / ".venv" / "Scripts" / "python.exe")
 
@@ -54,6 +55,17 @@ def evaluate_gate(
             pull_info = hybrid_cloud_pull(base_dir=BASE_DIR, db_path=target_db)
         except Exception as exc:
             pull_info = {"synced": False, "error": str(exc)}
+
+    in_cd, cd_until, cd_rem = check_cooldown(target_db)
+    with db_session(target_db) as conn:
+        today_races_cnt = int(
+            conn.execute("SELECT COUNT(*) FROM races WHERE race_date = ?", (today,)).fetchone()[0]
+        )
+        today_completed_cnt = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM races WHERE race_date = ? AND status = 'completed'", (today,)
+            ).fetchone()[0]
+        )
 
     # 1. Check highest-priority trigger: Upcoming 6'lı Ganyan T-30m Pre-Lock Window
     due_prelocks = find_due_altili_windows(
@@ -83,6 +95,17 @@ def evaluate_gate(
         }
 
     # 2. Check Morning Catch-Up (PC turned on after 10:25 and today's morning bulletin not yet done)
+    if today_races_cnt == 0 and in_cd:
+        return {
+            "open": False,
+            "reason": "TJK_COOLDOWN_ACTIVE",
+            "date": today,
+            "cooldown_until": cd_until,
+            "remaining_sec": cd_rem,
+            "istanbul_time": now.isoformat(),
+            "cloud_pull": pull_info,
+        }
+
     morning_entry = get_ledger_entry(today, "MORNING_DRAFT", db_path=target_db)
     if hour_float >= 10.4 and hour_float < 21.5 and morning_entry is None:
         prompt = (
@@ -127,6 +150,17 @@ def evaluate_gate(
             }
 
     # 4. Check Evening Post-Mortem (Tonight >= 22:35 OR yesterday's live races unsettled)
+    if in_cd and today_completed_cnt == 0:
+        return {
+            "open": False,
+            "reason": "TJK_COOLDOWN_ACTIVE",
+            "date": today,
+            "cooldown_until": cd_until,
+            "remaining_sec": cd_rem,
+            "istanbul_time": now.isoformat(),
+            "cloud_pull": pull_info,
+        }
+
     eve_today = get_ledger_entry(today, "EVENING_POSTMORTEM", db_path=target_db)
     if hour_float >= 22.58 and eve_today is None:
         prompt = (

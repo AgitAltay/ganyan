@@ -99,3 +99,61 @@ def test_fastapi_core_endpoints(tmp_path: Path):
     assert "coupon_audit" in analytics_json
     assert "winning_factors" in analytics_json
     assert len(analytics_json["winning_factors"]["overall_factors"]) == 10
+
+
+def test_daily_pipeline_never_falls_back_to_stale_date(tmp_path: Path, monkeypatch):
+    from contextlib import contextmanager
+    import backend.cli as cli_mod
+    from backend.db.schema import db_session as real_db_session
+    from backend.scraper.tjk_client import TjkRateLimitCooldownError
+
+    db_file = tmp_path / "stale_fallback.sqlite"
+    seed_realistic_history(end_date=date(2026, 12, 29), num_days=3, seed=7, db_path=db_file)
+
+    @contextmanager
+    def _tmp_session(path=None):
+        with real_db_session(db_file) as conn:
+            yield conn
+
+    async def _raise_cooldown(*args, **kwargs):
+        raise TjkRateLimitCooldownError("2026-12-31T15:06:58Z", 1800)
+
+    sent_msgs: list[str] = []
+
+    monkeypatch.setattr(cli_mod, "_ensure_models_ready", lambda: None)
+    monkeypatch.setattr(cli_mod, "is_protected_by_local_agent", lambda *a, **kw: False)
+    monkeypatch.setattr(cli_mod, "sync_single_day", _raise_cooldown)
+    monkeypatch.setattr(cli_mod, "db_session", _tmp_session)
+    monkeypatch.setattr(cli_mod, "is_telegram_configured", lambda: True)
+    monkeypatch.setattr(cli_mod, "send_telegram_message", lambda msg, **kw: sent_msgs.append(msg) or {"sent": True})
+
+    res = cli_mod._run_daily_pipeline("2026-12-31", send_telegram=True, actor="LOCAL_PRO_AGENT")
+    assert res["status"] == "no_races_for_target_date"
+    assert res["effective_date"] == "2026-12-31"
+    assert res["telegram"]["sent"] is False
+    assert sent_msgs == []
+
+    with real_db_session(db_file) as conn:
+        ledger_cnt = conn.execute("SELECT COUNT(*) FROM run_ledger WHERE race_date = '2026-12-29'").fetchone()[0]
+    assert ledger_cnt == 0
+
+
+def test_local_gate_closed_during_tjk_cooldown(tmp_path: Path):
+    from datetime import datetime
+    from backend.db.schema import init_db
+    from backend.engine.prelock import ISTANBUL_TZ
+    from backend.local_gate import evaluate_gate
+    from backend.scraper.tjk_client import record_cooldown
+
+    db_file = tmp_path / "gate_cooldown.sqlite"
+    init_db(db_file)
+    record_cooldown(1800, status_code=429, db_path=db_file)
+
+    decision = evaluate_gate(
+        now_ist=datetime(2026, 12, 31, 14, 0, tzinfo=ISTANBUL_TZ),
+        do_cloud_pull=False,
+        db_path=db_file,
+    )
+    assert decision["open"] is False
+    assert decision["reason"] == "TJK_COOLDOWN_ACTIVE"
+

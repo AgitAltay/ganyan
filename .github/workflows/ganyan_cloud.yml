@@ -73,6 +73,7 @@ jobs:
           fi
 
       - name: Analiz / T-30 dk Kilit / Gece Post-Mortem motorunu çalıştır
+        if: github.event_name != 'push'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -91,7 +92,13 @@ jobs:
           echo "Çalıştırılan mod: $MODE"
           python -m backend.cli cloud-tick --mode "$MODE"
 
+      - name: Push sonrası yalnızca statik JSON paketini güncelle (scraping ve Telegram kapalı)
+        if: github.event_name == 'push'
+        run: |
+          python -m backend.cli export-static
+
       - name: Güncel durum paketini ganyan-state dalına kaydet (tek sıkıştırılmış commit)
+        if: github.event_name != 'push'
         run: |
           python -m backend.cli pack-state --file /tmp/ganyan_state_bundle.tar.gz
           mkdir -p /tmp/state_repo

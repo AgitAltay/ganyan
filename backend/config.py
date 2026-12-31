@@ -74,7 +74,7 @@ DEFAULT_COUPON_BUDGETS: dict[str, float] = {
 # TJK Scraper polite rate limiting
 TJK_BASE_URL = "https://www.tjk.org"
 TJK_CITY_CONCURRENCY = 1
-TJK_REQUEST_DELAY_SEC = 2.5
+TJK_REQUEST_DELAY_SEC = 4.0
 TJK_DEFAULT_COOLDOWN_SEC = 1800
 
 # Statistical learning guardrails
