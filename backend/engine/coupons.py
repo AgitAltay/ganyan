@@ -29,6 +29,52 @@ def _active_runners(runners: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return non_scratched if non_scratched else list(runners)
 
 
+def _collapse_ekuri_runners(runners: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse active runners sharing the same TJK ekuri_group into one ticket entry with summed win prob."""
+    active = _active_runners(runners)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    singles: list[dict[str, Any]] = []
+    for r in active:
+        eg = str(r.get("ekuri_group") or "").strip()
+        if eg:
+            groups.setdefault(eg, []).append(r)
+        else:
+            singles.append(r)
+
+    collapsed: list[dict[str, Any]] = list(singles)
+    for eg, members in groups.items():
+        if len(members) == 1:
+            collapsed.append(members[0])
+            continue
+        members_sorted = sorted(
+            members,
+            key=lambda m: (
+                float(m.get("p_combined") or 0.0),
+                float(m.get("p_pure") if m.get("p_pure") is not None else (m.get("p_combined") or 0.0)),
+                -int(m["program_no"]),
+            ),
+            reverse=True,
+        )
+        rep = dict(members_sorted[0])
+        sum_comb = min(0.99, sum(float(m.get("p_combined") or 0.0) for m in members_sorted))
+        sum_pure = min(
+            0.99,
+            sum(
+                float(m.get("p_pure") if m.get("p_pure") is not None else (m.get("p_combined") or 0.0))
+                for m in members_sorted
+            ),
+        )
+        rep["p_combined"] = sum_comb
+        rep["p_pure"] = sum_pure
+        if any(m.get("p_agf") is not None for m in members_sorted):
+            sum_agf = min(0.99, sum(float(m.get("p_agf") or 0.0) for m in members_sorted))
+            rep["p_agf"] = sum_agf
+            rep["edge_pct"] = round(((sum_pure / max(1e-4, sum_agf)) - 1.0) * 100.0, 2)
+        rep["ekuri_mates"] = [int(m["program_no"]) for m in members_sorted[1:]]
+        collapsed.append(rep)
+    return collapsed
+
+
 def _dengeli_utility(runner: dict[str, Any]) -> float:
     pc = float(runner.get("p_combined") or 0.0)
     pp = float(runner.get("p_pure") if runner.get("p_pure") is not None else pc)
@@ -270,6 +316,7 @@ def optimize_nested_three_tiers(
     unit_cost_tl: float,
 ) -> dict[str, tuple[list[list[dict[str, Any]]], int, float, float]]:
     """Build strictly nested 3-tier 6'lı allocations: S_r(EKONOMIK) ⊆ S_r(DENGELI) ⊆ S_r(GENIS) for r=1..6."""
+    collapsed_legs = [_collapse_ekuri_runners(lr) for lr in leg_runners]
     unit = max(0.05, float(unit_cost_tl))
     cap_eko = float(budgets["EKONOMIK"])
     cap_den = float(budgets["DENGELI"])
@@ -280,10 +327,10 @@ def optimize_nested_three_tiers(
     max_combos_den = min(max_combos_gen, max(1, int(math.floor(cap_den / unit))))
     max_combos_eko = min(max_combos_den, max(1, int(math.floor(cap_eko / unit))))
 
-    scores = _compute_banko_scores(leg_runners, leg_entropies)
+    scores = _compute_banko_scores(collapsed_legs, leg_entropies)
 
     eko_res = _optimize_six_leg_allocation(
-        leg_runners,
+        collapsed_legs,
         leg_entropies,
         tier="EKONOMIK",
         budget_cap_tl=cap_eko,
@@ -293,7 +340,7 @@ def optimize_nested_three_tiers(
         max_combos_override=max_combos_eko,
     )
     den_res = _optimize_six_leg_allocation(
-        leg_runners,
+        collapsed_legs,
         leg_entropies,
         tier="DENGELI",
         budget_cap_tl=cap_den,
@@ -303,7 +350,7 @@ def optimize_nested_three_tiers(
         max_combos_override=max_combos_den,
     )
     gen_res = _optimize_six_leg_allocation(
-        leg_runners,
+        collapsed_legs,
         leg_entropies,
         tier="GENIS",
         budget_cap_tl=cap_gen,
@@ -406,9 +453,9 @@ def generate_coupons_for_date(
             if len(races) >= 6:
                 altili_races = races[-6:]
                 altili_no = 2 if len(races) >= 9 else 1
-                leg_runners = [r["runners"] for r in altili_races]
+                leg_runners = [_collapse_ekuri_runners(r["runners"]) for r in altili_races]
                 leg_entropies = [
-                    compute_shannon_entropy([float(x["p_combined"]) for x in lr if not x["scratched"]])
+                    compute_shannon_entropy([float(x["p_combined"]) for x in lr if not x.get("scratched")])
                     for lr in leg_runners
                 ]
 
@@ -432,7 +479,14 @@ def generate_coupons_for_date(
                         ent = leg_entropies[leg_idx - 1]
                         role = "TEK (BANKO)" if len(sel) == 1 else ("DAR ÇATI" if len(sel) <= 3 else "GENİŞ / SÜRPRİZ KORUMASI")
                         nos = [int(x["program_no"]) for x in sel]
-                        names = [f"{x['program_no']} {x['horse_name']} (%{float(x['p_combined'])*100:.1f})" for x in sel]
+                        names = [
+                            (
+                                f"{x['program_no']} {x['horse_name']} [Eküri #{','.join(str(m) for m in x['ekuri_mates'])}] (%{float(x['p_combined'])*100:.1f})"
+                                if x.get("ekuri_mates")
+                                else f"{x['program_no']} {x['horse_name']} (%{float(x['p_combined'])*100:.1f})"
+                            )
+                            for x in sel
+                        ]
                         legs_payload.append(
                             {
                                 "leg": leg_idx,

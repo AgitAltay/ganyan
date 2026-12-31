@@ -208,9 +208,13 @@ def _eval_race_probabilities(
 
 def _extract_agf_probs(active: list[FeatureRow]) -> np.ndarray | None:
     vals = [r.agf_pct for r in active]
-    if any(v is None or v <= 0 for v in vals):
+    pos_vals = [float(v) for v in vals if v is not None and float(v) > 0.0]
+    if len(pos_vals) < max(2, len(active) // 2) or sum(pos_vals) < 50.0:
         return None
-    arr = np.asarray([max(0.2, float(v)) for v in vals], dtype=np.float64)
+    arr = np.asarray(
+        [max(0.25, float(v)) if (v is not None and float(v) > 0.0) else 0.25 for v in vals],
+        dtype=np.float64,
+    )
     return arr / np.sum(arr)
 
 
@@ -581,7 +585,19 @@ def predict_dates(
                 dtype=np.float64,
             )
             if p_agf_vec is not None:
-                logits = alpha * np.log(np.clip(p_pure_vec, 1e-6, 1.0)) + beta * np.log(np.clip(p_agf_vec, 1e-6, 1.0)) + rule_adjs
+                is_cold_live = all(
+                    r.features[_FEAT_IDX["jockey_horse_starts"]] == 0.0
+                    and r.features[_FEAT_IDX["races_last_30d"]] == 0.0
+                    and r.features[_FEAT_IDX["speed_trend3"]] == 0.0
+                    for r in active
+                )
+                eff_alpha = min(alpha, 0.62) if is_cold_live else alpha
+                eff_beta = max(beta, 0.58) if is_cold_live else beta
+                logits = (
+                    eff_alpha * np.log(np.clip(p_pure_vec, 1e-6, 1.0))
+                    + eff_beta * np.log(np.clip(p_agf_vec, 1e-6, 1.0))
+                    + rule_adjs
+                )
             else:
                 logits = np.log(np.clip(p_pure_vec, 1e-6, 1.0)) + rule_adjs
             p_comb_vec = _softmax(logits)

@@ -313,7 +313,7 @@ def parse_race_header(race_no_text: str, race_config_text: str) -> dict[str, Any
 
     breed = "ARAP" if "arap" in cfg_low else "INGILIZ"
 
-    m_dist = re.search(r"(\d{3,4})\s*m", cfg_low)
+    m_dist = re.search(r"\b(\d{3,4})\s*(?:m\b|metre|kum|çim|cim|sentetik)", cfg_low)
     distance_m = int(m_dist.group(1)) if m_dist else 1400
 
     if "sentetik" in cfg_low:
@@ -353,7 +353,7 @@ def parse_race_header(race_no_text: str, race_config_text: str) -> dict[str, Any
             race_type = label
             break
 
-    m_prize = re.search(r"1\.\)\s*([\d.]+)\s*TL", cfg, re.IGNORECASE)
+    m_prize = re.search(r"1\.\)\s*([\d.]+)\s*(?:tl|t\b|₺)", cfg, re.IGNORECASE)
     first_prize = parse_turkish_amount(m_prize.group(1)) if m_prize else None
 
     return {
@@ -456,6 +456,24 @@ def _cell_link_or_text(td: Tag | None) -> str:
     return a.get_text(strip=True) if a else td.get_text(strip=True)
 
 
+def parse_pane_ekuri_map(pane: Tag) -> dict[int, str]:
+    """Parse TJK `<span class='tablo-ekuri'>[(3)BABA TUNA,(10)MAVİ DÜŞ] eküridir.</span>` blocks."""
+    ekuri_map: dict[int, str] = {}
+    group_idx = 0
+    for sp in pane.select("span.tablo-ekuri"):
+        txt = sp.get_text(" ", strip=True)
+        if not txt:
+            continue
+        for bracket in re.findall(r"\[([^\]]+)\]", txt):
+            pnos = [int(x) for x in re.findall(r"\((\d+)\)", bracket)]
+            if len(pnos) >= 2:
+                group_idx += 1
+                label = str(group_idx)
+                for pno in pnos:
+                    ekuri_map[pno] = label
+    return ekuri_map
+
+
 def parse_city_html(
     html: str,
     *,
@@ -505,6 +523,7 @@ def parse_city_html(
 
         payout_text = " ".join(c.get_text(" ", strip=True) for c in pane.select("div.bahisSonucCard"))
         payouts, plase_map = parse_payout_cards(payout_text, hdr["race_number"]) if is_results else ([], {})
+        pane_ekuri_map = parse_pane_ekuri_map(pane)
 
         entries: list[dict[str, Any]] = []
         tbody = table.select_one("tbody") or table
@@ -540,7 +559,7 @@ def parse_city_html(
                 agf_pct, agf_rank, agf_pct_2, agf_rank_2 = extract_agf_pair(tr, _R)
                 hp = parse_turkish_amount(tr.select_one(f"td.{_R}-Hc").get_text(strip=True) if tr.select_one(f"td.{_R}-Hc") else None)
                 equipment = parse_equipment_cell(name_td)
-                ekuri_group = extract_ekuri_group(tr, name_td)
+                ekuri_group = extract_ekuri_group(tr, name_td) or pane_ekuri_map.get(program_no)
                 margin_str = extract_margin_str(tr, scratched=scratched)
 
                 entries.append(
@@ -611,7 +630,7 @@ def parse_city_html(
                 gny = parse_turkish_amount(tr.select_one(f"td.{_P}-Gny").get_text(strip=True) if tr.select_one(f"td.{_P}-Gny") else None)
                 agf_pct, agf_rank, agf_pct_2, agf_rank_2 = extract_agf_pair(tr, _P)
                 equipment = parse_equipment_cell(name_td)
-                ekuri_group = extract_ekuri_group(tr, name_td)
+                ekuri_group = extract_ekuri_group(tr, name_td) or pane_ekuri_map.get(program_no)
                 scratched = is_non_runner(name_td.get_text(" ", strip=True)) or is_non_runner(jockey_name)
 
                 entries.append(

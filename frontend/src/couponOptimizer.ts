@@ -9,6 +9,54 @@ function activeRunners(runners: RunnerEntry[]): RunnerEntry[] {
   return nonScratched.length > 0 ? nonScratched : [...runners];
 }
 
+function collapseEkuriRunners(runners: RunnerEntry[]): RunnerEntry[] {
+  const active = activeRunners(runners);
+  const groups = new Map<string, RunnerEntry[]>();
+  const singles: RunnerEntry[] = [];
+  for (const r of active) {
+    const eg = (r.ekuri_group ?? '').trim();
+    if (eg) {
+      const arr = groups.get(eg) ?? [];
+      arr.push(r);
+      groups.set(eg, arr);
+    } else {
+      singles.push(r);
+    }
+  }
+  const collapsed: RunnerEntry[] = [...singles];
+  for (const members of groups.values()) {
+    if (members.length === 1) {
+      collapsed.push(members[0]);
+      continue;
+    }
+    const sorted = [...members].sort((a, b) => {
+      const dp = (b.p_combined ?? 0) - (a.p_combined ?? 0);
+      if (dp !== 0) return dp;
+      const dPure = (b.p_pure ?? b.p_combined ?? 0) - (a.p_pure ?? a.p_combined ?? 0);
+      if (dPure !== 0) return dPure;
+      return a.program_no - b.program_no;
+    });
+    const sumComb = Math.min(0.99, sorted.reduce((acc, m) => acc + (m.p_combined ?? 0), 0));
+    const sumPure = Math.min(0.99, sorted.reduce((acc, m) => acc + (m.p_pure ?? m.p_combined ?? 0), 0));
+    const hasAgf = sorted.some((m) => m.p_agf !== null && m.p_agf !== undefined);
+    const sumAgf = hasAgf
+      ? Math.min(0.99, sorted.reduce((acc, m) => acc + (m.p_agf ?? 0), 0))
+      : sorted[0].p_agf;
+    const edgePct =
+      hasAgf && sumAgf !== null && sumAgf !== undefined
+        ? Math.round(((sumPure / Math.max(1e-4, sumAgf)) - 1) * 10000) / 100
+        : sorted[0].edge_pct;
+    collapsed.push({
+      ...sorted[0],
+      p_combined: sumComb,
+      p_pure: sumPure,
+      p_agf: sumAgf,
+      edge_pct: edgePct,
+    });
+  }
+  return collapsed;
+}
+
 function dengeliUtility(runner: RunnerEntry): number {
   const pc = runner.p_combined ?? 0;
   const pp = runner.p_pure ?? pc;
@@ -242,14 +290,15 @@ function optimizeNestedTiers(
   entropies: number[],
   budgets: { ekonomik_tl: number; dengeli_tl: number; genis_tl: number; unit_cost_tl: number },
 ): Record<SixTier, SixLegResult> {
+  const collapsedLegs = legRunners.map((lr) => collapseEkuriRunners(lr));
   const unit = Math.max(0.05, budgets.unit_cost_tl);
   const maxCombosGen = Math.max(1, Math.floor(budgets.genis_tl / unit));
   const maxCombosDen = Math.min(maxCombosGen, Math.max(1, Math.floor(budgets.dengeli_tl / unit)));
   const maxCombosEko = Math.min(maxCombosDen, Math.max(1, Math.floor(budgets.ekonomik_tl / unit)));
 
-  const scores = computeBankoScores(legRunners, entropies);
+  const scores = computeBankoScores(collapsedLegs, entropies);
   const eko = optimizeSixLegs(
-    legRunners,
+    collapsedLegs,
     entropies,
     'EKONOMIK',
     budgets.ekonomik_tl,
@@ -259,7 +308,7 @@ function optimizeNestedTiers(
     maxCombosEko,
   );
   const den = optimizeSixLegs(
-    legRunners,
+    collapsedLegs,
     entropies,
     'DENGELI',
     budgets.dengeli_tl,
@@ -269,7 +318,7 @@ function optimizeNestedTiers(
     maxCombosDen,
   );
   const gen = optimizeSixLegs(
-    legRunners,
+    collapsedLegs,
     entropies,
     'GENIS',
     budgets.genis_tl,

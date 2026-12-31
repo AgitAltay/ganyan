@@ -178,6 +178,7 @@ def build_point_in_time_dataset(
         r.track_condition,
         r.first_prize_tl,
         r.son_800_sec,
+        r.altili_no,
         r.status,
         re.id AS entry_id,
         re.horse_id,
@@ -200,6 +201,7 @@ def build_point_in_time_dataset(
         re.last_six_str,
         re.equipment,
         re.agf_pct_1,
+        re.agf_pct_2,
         re.probable_odds,
         re.closing_ganyan,
         re.finish_position,
@@ -364,16 +366,32 @@ def build_point_in_time_dataset(
                     hid = int(r["horse_id"])
                     eid = int(r["entry_id"])
                     hh = horse_hist.get(hid, [])
-                    starts = len(hh)
+                    l6_raw = str(r.get("last_six_str") or "")
+                    l6_pos = [10 if ch == "0" else int(ch) for ch in l6_raw if ch.isdigit()]
+                    starts = len(hh) if hh else len(l6_pos)
                     is_debut = 1.0 if starts == 0 else 0.0
 
                     # 1. Speed & Time
                     speeds = [x["speed"] for x in hh]
-                    speed_last1 = speeds[-1] if speeds else 0.0
-                    speed_mean3 = float(np.mean(speeds[-3:])) if speeds else 0.0
-                    speed_max5 = float(np.max(speeds[-5:])) if speeds else 0.0
-                    speed_trend3 = (speeds[-1] - speeds[-3]) if len(speeds) >= 3 else (speeds[-1] - speeds[0] if len(speeds) == 2 else 0.0)
-                    speed_std = float(np.std(speeds[-5:])) if len(speeds) >= 2 else 0.5
+                    if speeds:
+                        speed_last1 = speeds[-1]
+                        speed_mean3 = float(np.mean(speeds[-3:]))
+                        speed_max5 = float(np.max(speeds[-5:]))
+                        speed_trend3 = (speeds[-1] - speeds[-3]) if len(speeds) >= 3 else (speeds[-1] - speeds[0] if len(speeds) == 2 else 0.0)
+                        speed_std = float(np.std(speeds[-5:])) if len(speeds) >= 2 else 0.5
+                    elif l6_pos:
+                        # Strictly pre-race TJK program form prior when horse has no local DB rows yet
+                        speed_last1 = float(np.clip((4.5 - float(l6_pos[-1])) / 2.8, -1.2, 1.2))
+                        speed_mean3 = float(np.clip((4.5 - float(np.mean(l6_pos[-3:]))) / 2.8, -1.2, 1.2))
+                        speed_max5 = float(np.clip((4.5 - float(min(l6_pos[-5:]))) / 2.8, -1.2, 1.2))
+                        speed_trend3 = 0.0
+                        speed_std = 0.5
+                    else:
+                        speed_last1 = 0.0
+                        speed_mean3 = 0.0
+                        speed_max5 = 0.0
+                        speed_trend3 = 0.0
+                        speed_std = 0.5
 
                     eid_vs_par = (par_sec - float(r["eid_sec"])) if r["eid_sec"] else 0.0
                     son800_list = [x["son800_idx"] for x in hh[-4:] if x["son800_idx"] is not None]
@@ -382,8 +400,12 @@ def build_point_in_time_dataset(
                     best_dist_speed = float(np.max(dist_speeds)) if dist_speeds else speed_mean3
 
                     # 2. Track, Surface & Distance Affinity
-                    h_wins = sum(1 for x in hh if x["pos"] == 1)
-                    h_top3 = sum(1 for x in hh if x["pos"] <= 3)
+                    if hh:
+                        h_wins = sum(1 for x in hh if x["pos"] == 1)
+                        h_top3 = sum(1 for x in hh if x["pos"] <= 3)
+                    else:
+                        h_wins = sum(1 for pos in l6_pos if pos == 1)
+                        h_top3 = sum(1 for pos in l6_pos if pos <= 3)
                     t_runs = [x for x in hh if x["track_id"] == track_id]
                     s_runs = [x for x in hh if x["surface"] == surface]
                     d_runs = [x for x in hh if x["dist_bucket"] == d_bucket]
@@ -528,7 +550,11 @@ def build_point_in_time_dataset(
                             horse_name=r["horse_name"],
                             scratched=int(r["scratched"]),
                             finish_position=r["finish_position"],
-                            agf_pct=r["agf_pct_1"],
+                            agf_pct=(
+                                r["agf_pct_2"]
+                                if (r.get("altili_no") == 2 and r.get("agf_pct_2") is not None)
+                                else r["agf_pct_1"]
+                            ),
                             probable_odds=r["probable_odds"],
                             closing_ganyan=r["closing_ganyan"],
                             running_style=style,
