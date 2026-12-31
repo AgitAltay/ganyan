@@ -1,0 +1,233 @@
+"""Tests for TJK HTML parser edge cases, SQLite repository, CSV importer, and DuckDB analytics."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from backend.db.analytics import get_analytics_overview, query_historical_stats, refresh_analytics_parquet
+from backend.db.repository import assign_altili_legs_for_day, get_db_summary, upsert_race_card
+from backend.db.schema import db_session, init_db
+from backend.scraper.importer import import_race_csv, import_tjk_html
+from backend.scraper.tjk_parser import (
+    parse_city_html,
+    parse_domestic_track_tabs,
+    parse_payout_cards,
+    parse_turkish_amount,
+    parse_weight_kg,
+)
+
+SAMPLE_TABS_HTML = """
+<ul class="gunluk-tabs">
+  <li><a data-sehir-id="3" href="#">İstanbul</a></li>
+  <li><a data-sehir-id="1" href="#">Adana</a></li>
+  <li><a data-sehir-id="99" href="#">Gulfstream Park ABD</a></li>
+  <li><a data-sehir-id="8" href="#">Şanlıurfa</a></li>
+</ul>
+"""
+
+SAMPLE_PROGRAM_HTML = """
+<div class="races-panes">
+  <div>
+    <div class="race-details">
+      <h3 class="race-no">1. Koşu : 14:30</h3>
+      <h3 class="race-config">Handikap 15 / 4 ve Yukarı Araplar, 1400m Kum Normal 1.) 350.000 TL</h3>
+    </div>
+    <table class="tablesorter">
+      <tbody>
+        <tr>
+          <td class="gunluk-GunlukYarisProgrami-SiraId">4</td>
+          <td class="gunluk-GunlukYarisProgrami-AtAdi">
+            <a href="../../Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId=109699&Era=today">KAFKAS FIRTINASI(4)</a>
+            <sup>KGKapalı gözlük takılacağını ifade eder.</sup>
+            <sup>DBDil bağı takılacağını ifade eder.</sup>
+          </td>
+          <td class="gunluk-GunlukYarisProgrami-Yas">5y k a</td>
+          <td class="gunluk-GunlukYarisProgrami-Baba">KAİZBERT (RU) - NAZLI KIZ / TURBO</td>
+          <td class="gunluk-GunlukYarisProgrami-Kilo">55+0.70Fazla Kilo</td>
+          <td class="gunluk-GunlukYarisProgrami-JokeAdi"><a href="#">A.ÇELİK</a></td>
+          <td class="gunluk-GunlukYarisProgrami-SahipAdi"><a href="#">M.KAYA</a></td>
+          <td class="gunluk-GunlukYarisProgrami-AntronorAdi"><a href="#">S.DEMİR</a></td>
+          <td class="gunluk-GunlukYarisProgrami-StartId">11</td>
+          <td class="gunluk-GunlukYarisProgrami-Hc">64</td>
+          <td class="gunluk-GunlukYarisProgrami-Son6Yaris">121341</td>
+          <td class="gunluk-GunlukYarisProgrami-KGS">18</td>
+          <td class="gunluk-GunlukYarisProgrami-s20">19</td>
+          <td class="gunluk-GunlukYarisProgrami-DERECE"><span id="aciklamaFancyDrc">1.35.42</span></td>
+          <td class="gunluk-GunlukYarisProgrami-Gny">2,45</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%32,5(1)</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisProgrami-SiraId">7</td>
+          <td class="gunluk-GunlukYarisProgrami-AtAdi">
+            <a href="../../Query/ConnectedPage/AtKosuBilgileri?1=1&QueryParameter_AtId=110001&Era=today">SKY TURK(7) (USA)</a>
+            <sup>SKGStart kutusu gözlüğü takılacağını ifade eder.</sup>
+          </td>
+          <td class="gunluk-GunlukYarisProgrami-Yas">4y d a</td>
+          <td class="gunluk-GunlukYarisProgrami-Baba">TURBO - GÜLHANIM / ÖZGÜNHAN</td>
+          <td class="gunluk-GunlukYarisProgrami-Kilo">58,5</td>
+          <td class="gunluk-GunlukYarisProgrami-JokeAdi"><a href="#">E.BOZDAĞ</a><sup>APApranti</sup></td>
+          <td class="gunluk-GunlukYarisProgrami-SahipAdi"><a href="#">A.YILMAZ</a></td>
+          <td class="gunluk-GunlukYarisProgrami-AntronorAdi"><a href="#">K.ARSLAN</a></td>
+          <td class="gunluk-GunlukYarisProgrami-StartId">2</td>
+          <td class="gunluk-GunlukYarisProgrami-Hc">59</td>
+          <td class="gunluk-GunlukYarisProgrami-Son6Yaris">342122</td>
+          <td class="gunluk-GunlukYarisProgrami-KGS">14</td>
+          <td class="gunluk-GunlukYarisProgrami-s20">16</td>
+          <td class="gunluk-GunlukYarisProgrami-DERECE">1.36.10</td>
+          <td class="gunluk-GunlukYarisProgrami-Gny">5,80</td>
+          <td class="gunluk-GunlukYarisProgrami-AGFORAN">%14(3)</td>
+        </tr>
+      </tbody>
+    </table>
+  </div>
+</div>
+"""
+
+SAMPLE_RESULTS_HTML = """
+<div class="races-panes">
+  <div>
+    <div class="race-details">
+      <h3 class="race-no">1. Koşu : 14:30</h3>
+      <h3 class="race-config">Handikap 15 / 4 ve Yukarı Araplar, 1400m Kum Normal</h3>
+    </div>
+    <div class="bsinfo-Son800">Son 800 : 0.54.80 - 0.55.10</div>
+    <table class="tablesorter">
+      <tbody>
+        <tr>
+          <td class="gunluk-GunlukYarisSonuclari-SONUCNO">1</td>
+          <td class="gunluk-GunlukYarisSonuclari-AtAdi3"><a href="?QueryParameter_AtId=109699">(4)KAFKAS FIRTINASI</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Yas">5y k a</td>
+          <td class="gunluk-GunlukYarisSonuclari-Baba">KAİZBERT (RU) - NAZLI KIZ / TURBO</td>
+          <td class="gunluk-GunlukYarisSonuclari-Kilo">55+0.70Fazla Kilo</td>
+          <td class="gunluk-GunlukYarisSonuclari-JokeAdi"><a href="#">A.ÇELİK</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-SahipAdi"><a href="#">M.KAYA</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-AntronorAdi"><a href="#">S.DEMİR</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Derece">1.35.12</td>
+          <td class="gunluk-GunlukYarisSonuclari-Gny">2,65</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%33(1)</td>
+          <td class="gunluk-GunlukYarisSonuclari-StartId">11</td>
+          <td class="gunluk-GunlukYarisSonuclari-Hc">64</td>
+        </tr>
+        <tr>
+          <td class="gunluk-GunlukYarisSonuclari-SONUCNO">0</td>
+          <td class="gunluk-GunlukYarisSonuclari-AtAdi3"><a href="?QueryParameter_AtId=110001">SKY TURK(7) (USA)</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Yas">4y d a</td>
+          <td class="gunluk-GunlukYarisSonuclari-Baba">TURBO - GÜLHANIM / ÖZGÜNHAN</td>
+          <td class="gunluk-GunlukYarisSonuclari-Kilo">58,5</td>
+          <td class="gunluk-GunlukYarisSonuclari-JokeAdi"><a href="#">E.BOZDAĞ</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-SahipAdi"><a href="#">A.YILMAZ</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-AntronorAdi"><a href="#">K.ARSLAN</a></td>
+          <td class="gunluk-GunlukYarisSonuclari-Derece">Koşmaz</td>
+          <td class="gunluk-GunlukYarisSonuclari-Gny">-</td>
+          <td class="gunluk-GunlukYarisSonuclari-AGFORAN">%14(3)</td>
+          <td class="gunluk-GunlukYarisSonuclari-StartId">2</td>
+          <td class="gunluk-GunlukYarisSonuclari-Hc">59</td>
+        </tr>
+      </tbody>
+    </table>
+    <div class="bahisSonucCard">
+      7'Lİ GANYAN 1/2/3/4/5/6/4 125.450,80 TL
+      6'LI GANYAN 2/3/4/5/6/4 18.720,50 TL
+      GANYAN 4 2,65 TL
+      PLASE 4 1,35 TL
+      İKİLİ 4/7 14,90 TL
+      SIRALI İKİLİ 4/7 29,10 TL
+    </div>
+  </div>
+</div>
+"""
+
+
+def test_domestic_track_filtering():
+    tabs = parse_domestic_track_tabs(SAMPLE_TABS_HTML)
+    ids = [sid for sid, _ in tabs]
+    assert ids == [3, 1, 8]
+    assert 99 not in ids
+
+
+def test_tjk_parser_program_and_results_edge_cases():
+    assert parse_weight_kg("55+0.70Fazla Kilo") == 55.7
+    assert parse_weight_kg("58,5") == 58.5
+    assert parse_turkish_amount("18.720,50") == 18720.50
+
+    prog_cards = parse_city_html(SAMPLE_PROGRAM_HTML, race_date="2026-12-28", sehir_id=3, is_results=False)
+    assert len(prog_cards) == 1
+    card = prog_cards[0]
+    assert card["breed"] == "ARAP"
+    assert card["distance_m"] == 1400
+    assert card["surface"] == "Kum"
+    assert card["first_prize_tl"] == 350000.0
+    e0, e1 = card["entries"]
+    # Program No vs physical Start Gate separation
+    assert e0["program_no"] == 4
+    assert e0["start_gate"] == 11
+    assert e0["tjk_at_id"] == 109699
+    assert e0["horse_name"] == "KAFKAS FIRTINASI"
+    assert e0["equipment"] == "KG DB"
+    assert e0["weight_kg"] == 55.7
+    assert e0["sire"] == "KAİZBERT (RU)"
+    assert e0["dam_sire"] == "TURBO"
+    assert e0["agf_pct_1"] == 32.5
+    assert e0["agf_rank_1"] == 1
+
+    assert e1["program_no"] == 7
+    assert e1["start_gate"] == 2
+    assert e1["horse_name"] == "SKY TURK (USA)"
+    assert e1["equipment"] == "SKG"
+    assert e1["is_apprentice"] is True
+
+    res_cards = parse_city_html(SAMPLE_RESULTS_HTML, race_date="2026-12-28", sehir_id=3, is_results=True)
+    assert len(res_cards) == 1
+    rc = res_cards[0]
+    assert rc["son_800_sec"] == 54.8
+    re0, re1 = rc["entries"]
+    assert re0["program_no"] == 4
+    assert re0["start_gate"] == 11
+    assert re0["finish_position"] == 1
+    assert re0["scratched"] is False
+    assert re0["plase_payout_tl"] == 1.35
+
+    assert re1["program_no"] == 7
+    assert re1["start_gate"] == 2
+    assert re1["scratched"] is True
+    assert re1["finish_position"] is None
+
+    # Ensure 7'Lİ GANYAN does not leak into single GANYAN
+    payouts, _ = parse_payout_cards(
+        "7'Lİ GANYAN 1/2/3/4/5/6/4 125.450,80 TL GANYAN 4 2,65 TL 6'LI GANYAN 2/3/4/5/6/4 18.720,50 TL", 1
+    )
+    ganyan_rows = [p for p in payouts if p["pool_type"] == "ganyan"]
+    assert len(ganyan_rows) == 1
+    assert ganyan_rows[0]["payout_tl"] == 2.65
+    six_rows = [p for p in payouts if p["pool_type"] == "6li_1"]
+    assert len(six_rows) == 1
+    assert six_rows[0]["payout_tl"] == 18720.5
+
+
+def test_db_upsert_csv_import_and_duckdb_analytics(tmp_path: Path):
+    db_file = tmp_path / "test_ganyan.sqlite"
+    pq_file = tmp_path / "entries.parquet"
+    init_db(db_file)
+
+    import_tjk_html(SAMPLE_PROGRAM_HTML, race_date="2026-12-28", track_name="İstanbul", is_results=False, db_path=db_file)
+    import_tjk_html(SAMPLE_RESULTS_HTML, race_date="2026-12-28", track_name="İstanbul", is_results=True, db_path=db_file)
+
+    csv_sample = (
+        "program_no,horse_name,age,origin,weight,jockey,owner_trainer,venue,file_date,race_no,distance_m,surface,breed,finish_position,closing_ganyan,agf_pct_1\n"
+        "1,YILDIRIM HAN KG SK,4y d e,TOROK (IRE) - MELİSA,58,H.KARATAŞ,M.YILMAZ,Ankara,2026-12-27,1,1600,Çim,INGILIZ,1,3.20,28.5\n"
+        "2,FOREIGN HORSE,4y d e,GALILEO,58,J.DOE,T.DOE,Gulfstream Park,2026-12-27,1,1600,Çim,INGILIZ,1,2.10,40.0\n"
+    )
+    imp = import_race_csv(csv_sample, db_path=db_file)
+    assert imp["imported_races"] == 1
+    assert imp["skipped_foreign_rows"] == 1
+
+    summary = get_db_summary(db_file)
+    assert summary["races_total"] == 2
+    assert summary["completed_races"] == 2
+    assert summary["domestic_tracks_count"] == 10
+
+    refresh_analytics_parquet(db_path=db_file, parquet_path=pq_file)
+    stats = query_historical_stats(group_by="track", min_starts=1, db_path=db_file, parquet_path=pq_file)
+    assert len(stats) == 2
+    overview = get_analytics_overview(db_path=db_file, parquet_path=pq_file)
+    assert overview["summary"]["races"] == 2

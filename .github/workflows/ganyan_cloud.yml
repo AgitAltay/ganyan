@@ -1,0 +1,120 @@
+name: Ganyan 7/24 Bulut Analiz ve Mobil Yayın
+
+on:
+  schedule:
+    # 10:30 Europe/Istanbul (07:30 UTC) — Sabah Ön Bülten & İlk AGF Kaydı
+    - cron: '30 7 * * *'
+    # 12:00 - 19:40 Europe/Istanbul (09:00 - 16:40 UTC) — Her 20 dk'da bir Dinamik T-30 dk Kilit Kontrolü
+    - cron: '*/20 9-16 * * *'
+    # 22:45 Europe/Istanbul (19:45 UTC) — Gece Resmi Sonuç Değerlendirme & Öz-Öğrenme
+    - cron: '45 19 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Çalıştırma modu'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - morning
+          - prelock_force
+          - evening
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: ganyan-cloud-pipeline
+  cancel-in-progress: false
+
+jobs:
+  analyze_and_deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    steps:
+      - name: Depoyu indir
+        uses: actions/checkout@v4
+
+      - name: Python 3.13 kur
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+          cache: 'pip'
+
+      - name: Node.js 22 kur
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Python bağımlılıklarını kur
+        run: |
+          python -m pip install --upgrade pip
+          pip install fastapi uvicorn python-multipart httpx truststore beautifulsoup4 numpy scipy scikit-learn lightgbm duckdb pyarrow pydantic
+
+      - name: Bulut durum paketini (ganyan-state) geri yükle
+        run: |
+          if git ls-remote --exit-code --heads origin ganyan-state >/dev/null 2>&1; then
+            git fetch origin ganyan-state --depth=1
+            git show FETCH_HEAD:ganyan_state_bundle.tar.gz > /tmp/ganyan_state_bundle.tar.gz
+            python -m backend.cli unpack-state --file /tmp/ganyan_state_bundle.tar.gz
+          else
+            echo "İlk bulut kurulumu: ganyan-state dalı henüz yok, başlangıç modeli oluşturulacak."
+          fi
+
+      - name: Analiz / T-30 dk Kilit / Gece Post-Mortem motorunu çalıştır
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          PUBLIC_SITE_URL: https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/
+        run: |
+          MODE="${{ github.event.inputs.mode || 'auto' }}"
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "30 7 * * *" ]; then
+              MODE="morning"
+            elif [ "${{ github.event.schedule }}" = "45 19 * * *" ]; then
+              MODE="evening"
+            else
+              MODE="prelock"
+            fi
+          fi
+          echo "Çalıştırılan mod: $MODE"
+          python -m backend.cli cloud-tick --mode "$MODE"
+
+      - name: Güncel durum paketini ganyan-state dalına kaydet (tek sıkıştırılmış commit)
+        run: |
+          python -m backend.cli pack-state --file /tmp/ganyan_state_bundle.tar.gz
+          mkdir -p /tmp/state_repo
+          cp /tmp/ganyan_state_bundle.tar.gz /tmp/state_repo/ganyan_state_bundle.tar.gz
+          cd /tmp/state_repo
+          git init -b ganyan-state
+          git config user.name "ganyan-cloud-bot"
+          git config user.email "ganyan-bot@users.noreply.github.com"
+          git add ganyan_state_bundle.tar.gz
+          git commit -m "chore(state): bulut veri ve model güncellemesi $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" ganyan-state:ganyan-state
+
+      - name: Mobil uyumlu React arayüzünü derle (GitHub Pages)
+        working-directory: frontend
+        run: |
+          npm ci
+          npm run build
+
+      - name: GitHub Pages paketini yükle
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: frontend/dist
+
+      - name: GitHub Pages üzerine yayınla
+        id: deployment
+        uses: actions/deploy-pages@v4

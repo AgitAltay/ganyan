@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "ganyan-mcp": {
+      "command": "c:\\Users\\agita\\OneDrive\\Masaüstü\\ganyan\\.venv\\Scripts\\python.exe",
+      "args": [
+        "c:\\Users\\agita\\OneDrive\\Masaüstü\\ganyan\\backend\\mcp_server.py"
+      ],
+      "env": {
+        "PYTHONPATH": "c:\\Users\\agita\\OneDrive\\Masaüstü\\ganyan"
+      }
+    }
+  }
+}
