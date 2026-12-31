@@ -346,14 +346,36 @@ def assign_altili_legs_for_day(conn: sqlite3.Connection, race_date: str, track_i
 
 
 def purge_benchmark_data(db_path: Path | str | None = None) -> dict[str, int]:
-    """Delete all benchmark_seed races and linked records cleanly."""
+    """Delete all benchmark_seed races, linked child rows, synthetic models, and orphan horses cleanly."""
     with db_session(db_path) as conn:
+        bench_race_ids = [
+            int(r["id"])
+            for r in conn.execute("SELECT id FROM races WHERE source = 'benchmark_seed'").fetchall()
+        ]
         bench_dates = [
             (r["race_date"], r["track_id"])
             for r in conn.execute(
                 "SELECT DISTINCT race_date, track_id FROM races WHERE source = 'benchmark_seed'"
             ).fetchall()
         ]
+        if bench_race_ids:
+            for i in range(0, len(bench_race_ids), 400):
+                chunk = bench_race_ids[i : i + 400]
+                ph = ",".join("?" for _ in chunk)
+                eids = [
+                    int(r[0])
+                    for r in conn.execute(
+                        f"SELECT id FROM race_entries WHERE race_id IN ({ph})", chunk
+                    ).fetchall()
+                ]
+                for j in range(0, len(eids), 400):
+                    ec = eids[j : j + 400]
+                    eph = ",".join("?" for _ in ec)
+                    conn.execute(f"DELETE FROM predictions WHERE race_entry_id IN ({eph})", ec)
+                    conn.execute(f"DELETE FROM agf_snapshots WHERE race_entry_id IN ({eph})", ec)
+                conn.execute(f"DELETE FROM exotic_predictions WHERE race_id IN ({ph})", chunk)
+                conn.execute(f"DELETE FROM race_entries WHERE race_id IN ({ph})", chunk)
+
         deleted_races = conn.execute("DELETE FROM races WHERE source = 'benchmark_seed'").rowcount
         deleted_coupons = 0
         deleted_pms = 0
@@ -373,7 +395,25 @@ def purge_benchmark_data(db_path: Path | str | None = None) -> dict[str, int]:
                 deleted_payouts += conn.execute(
                     "DELETE FROM race_payouts WHERE race_date = ? AND track_id = ?", (rd, tid)
                 ).rowcount
-        # Clean orphan horses no longer referenced
+                conn.execute(
+                    "DELETE FROM altili_locks WHERE race_date = ? AND track_id = ?", (rd, tid)
+                )
+                conn.execute(
+                    "DELETE FROM agent_reports WHERE race_date = ? AND track_id = ?", (rd, tid)
+                )
+        if deleted_races > 0:
+            conn.execute("DELETE FROM learned_rules")
+            real_completed = conn.execute(
+                "SELECT COUNT(*) FROM races WHERE status = 'completed' AND source != 'benchmark_seed'"
+            ).fetchone()[0]
+            if real_completed < 30:
+                conn.execute("DELETE FROM model_registry")
+            for rd in sorted({rd for rd, _ in bench_dates}):
+                has_any_real = conn.execute(
+                    "SELECT 1 FROM races WHERE race_date = ? LIMIT 1", (rd,)
+                ).fetchone()
+                if not has_any_real:
+                    conn.execute("DELETE FROM run_ledger WHERE race_date = ?", (rd,))
         deleted_horses = conn.execute(
             "DELETE FROM horses WHERE id NOT IN (SELECT DISTINCT horse_id FROM race_entries)"
         ).rowcount

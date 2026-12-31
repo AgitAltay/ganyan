@@ -411,11 +411,30 @@ def build_point_in_time_dataset(
                     d_runs = [x for x in hh if x["dist_bucket"] == d_bucket]
                     w_runs = [x for x in hh if x["is_wet"]]
 
+                    # Parse surface-tagged TJK `Son 6` tokens like 'K4K1S2Ç3' for surface-specific prior when DB has no runs on today's surface
+                    l6_surf_pos: list[int] = []
+                    if not s_runs and l6_raw:
+                        _surf_code = {"Kum": "K", "Çim": "Ç", "Sentetik": "S"}.get(surface, "")
+                        if _surf_code:
+                            import re as _re
+
+                            for _sc, _dg in _re.findall(r"([KÇCSkçcs])\s*(\d)", l6_raw):
+                                _sc_u = "Ç" if _sc.upper() in ("Ç", "C") else _sc.upper()
+                                if _sc_u == _surf_code:
+                                    l6_surf_pos.append(10 if _dg == "0" else int(_dg))
+
                     horse_win_eb = _eb_rate(h_wins, starts, 0.11, 8.0)
                     horse_top3_eb = _eb_rate(h_top3, starts, 0.31, 8.0)
                     horse_track_eb = _eb_rate(sum(1 for x in t_runs if x["pos"] == 1), len(t_runs), horse_win_eb, 6.0)
-                    horse_surf_eb = _eb_rate(sum(1 for x in s_runs if x["pos"] == 1), len(s_runs), horse_win_eb, 6.0)
-                    horse_surf_t3_eb = _eb_rate(sum(1 for x in s_runs if x["pos"] <= 3), len(s_runs), horse_top3_eb, 6.0)
+                    if s_runs:
+                        horse_surf_eb = _eb_rate(sum(1 for x in s_runs if x["pos"] == 1), len(s_runs), horse_win_eb, 6.0)
+                        horse_surf_t3_eb = _eb_rate(sum(1 for x in s_runs if x["pos"] <= 3), len(s_runs), horse_top3_eb, 6.0)
+                    elif l6_surf_pos:
+                        horse_surf_eb = _eb_rate(sum(1 for p in l6_surf_pos if p == 1), len(l6_surf_pos), horse_win_eb, 6.0)
+                        horse_surf_t3_eb = _eb_rate(sum(1 for p in l6_surf_pos if p <= 3), len(l6_surf_pos), horse_top3_eb, 6.0)
+                    else:
+                        horse_surf_eb = horse_win_eb
+                        horse_surf_t3_eb = horse_top3_eb
                     horse_dist_eb = _eb_rate(sum(1 for x in d_runs if x["pos"] == 1), len(d_runs), horse_win_eb, 6.0)
                     horse_wet_eb = _eb_rate(sum(1 for x in w_runs if x["pos"] == 1), len(w_runs), horse_win_eb, 5.0)
                     surface_switch = 1.0 if (hh and hh[-1]["surface"] != surface) else 0.0

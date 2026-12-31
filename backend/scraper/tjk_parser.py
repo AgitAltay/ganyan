@@ -21,18 +21,18 @@ _R = "gunluk-GunlukYarisSonuclari"
 _EQUIPMENT_CODE_RE = re.compile(r"^([A-ZİÇĞÖŞÜ]+?)[A-ZİÇĞÖŞÜ][a-zçğıöşü]")
 _WEIGHT_RE = re.compile(r"^\s*(\d+(?:[.,]\d+)?)\s*(?:\+\s*(\d+(?:[.,]\d+)?))?")
 
-# Strict payout patterns with negative lookbehind so 7'Lİ GANYAN never leaks into GANYAN
+# Strict payout patterns supporting both TJK HTML (`GANYAN 13 5,00`) and official CSV (`GANYAN(13) :5,00 TL`)
 _SINGLE_POOL_PATTERNS: dict[str, re.Pattern[str]] = {
-    "ganyan": re.compile(r"(?<![\w'İ])GANYAN\s+(\d{1,3})\s+([\d.,]+)"),
-    "ikili": re.compile(r"(?<![\w'İ])İKİLİ\s+(\d+/\d+)\s+([\d.,]+)"),
-    "sirali_ikili": re.compile(r"(?<![\w'İ])SIRALI\s+İKİLİ\s+(\d+/\d+)\s+([\d.,]+)"),
-    "uclu": re.compile(r"(?<![\w'İ])ÜÇLÜ\s+BAHİS\s+(\d+/\d+/\d+)\s+([\d.,]+)"),
+    "ganyan": re.compile(r"(?<![\w'İ])GANYAN\s*\(?(\d{1,3})\)?\s*:?\s*([\d.,]+)"),
+    "ikili": re.compile(r"(?<![\w'İ])İKİLİ\s*\(?(\d+/\d+)\)?\s*:?\s*([\d.,]+)"),
+    "sirali_ikili": re.compile(r"(?<![\w'İ])SIRALI\s+İKİLİ\s*\(?(\d+/\d+)\)?\s*:?\s*([\d.,]+)"),
+    "uclu": re.compile(r"(?<![\w'İ])ÜÇLÜ\s+BAHİS\s*\(?(\d+/\d+/\d+)\)?\s*:?\s*([\d.,]+)"),
 }
-_PLASE_PATTERN = re.compile(r"(?<![\w'İ])PLASE\s+(\d{1,3})\s+([\d.,]+)")
+_PLASE_PATTERN = re.compile(r"(?<![\w'İ])PLASE\s*\(?(\d{1,3})\)?\s*:?\s*([\d.,]+)")
 _MULTI_POOL_PATTERNS: dict[str, re.Pattern[str]] = {
-    "5li": re.compile(r"(?<![\w'İ])5'L[İI]\s+GANYAN\s+(\d+(?:,\d+)*(?:/\d+(?:,\d+)*){4})\s+([\d.,]+)"),
-    "6li": re.compile(r"(?<![\w'İ])6'L[İI]\s+GANYAN\s+(\d+(?:,\d+)*(?:/\d+(?:,\d+)*){5})\s+([\d.,]+)"),
-    "7li": re.compile(r"(?<![\w'İ])7'L[İI]\s+GANYAN\s+(\d+(?:,\d+)*(?:/\d+(?:,\d+)*){6})\s+([\d.,]+)"),
+    "5li": re.compile(r"(?<![\w'İ])5'L[İI]\s+GANYAN\s*\(?(\d+(?:,\d+)*(?:/\d+(?:,\d+)*){4})\)?\s*:?\s*([\d.,]+)"),
+    "6li": re.compile(r"(?:([12])\.\s*)?(?<![\w'İ])6'L[İI]\s+GANYAN\s*\(?(\d+(?:,\d+)*(?:/\d+(?:,\d+)*){5})\)?\s*:?\s*([\d.,]+)"),
+    "7li": re.compile(r"(?<![\w'İ])7'L[İI]\s+GANYAN\s*\(?(\d+(?:,\d+)*(?:/\d+(?:,\d+)*){6})\)?\s*:?\s*([\d.,]+)"),
 }
 
 
@@ -66,14 +66,14 @@ def parse_weight_kg(text: str | None) -> float | None:
 
 
 def parse_time_to_seconds(text: str | None) -> float | None:
-    """Parse TJK race/split time '1.24.55' or '0.58.40' to seconds."""
+    """Parse TJK race/split time '1.24.55', '1:53.76', or '0.58.40' to seconds."""
     if not text:
         return None
     s = text.strip()
-    m = re.match(r"(\d+)\.(\d{2})\.(\d{2})", s)
+    m = re.match(r"(\d+)[:.](\d{2})[:.](\d{2})", s)
     if m:
         return round(int(m.group(1)) * 60 + int(m.group(2)) + int(m.group(3)) / 100.0, 2)
-    m2 = re.match(r"(\d{1,2})\.(\d{2})$", s)
+    m2 = re.match(r"(\d{1,2})[:.](\d{2})$", s)
     if m2:
         return round(int(m2.group(1)) + int(m2.group(2)) / 100.0, 2)
     return None
@@ -408,14 +408,21 @@ def parse_payout_cards(block_text: str, race_number: int) -> tuple[list[dict[str
     for pool_type, pattern in _MULTI_POOL_PATTERNS.items():
         matches = list(pattern.finditer(text))
         for idx, m in enumerate(matches, start=1):
-            amt = parse_turkish_amount(m.group(2))
+            if pool_type == "6li":
+                explicit_no = m.group(1)
+                combo = m.group(2)
+                amt = parse_turkish_amount(m.group(3))
+                key = f"6li_{explicit_no}" if explicit_no else f"6li_{idx}"
+            else:
+                combo = m.group(1)
+                amt = parse_turkish_amount(m.group(2))
+                key = pool_type
             if amt is not None:
-                key = f"{pool_type}_{idx}" if pool_type == "6li" else pool_type
                 payouts.append(
                     {
                         "race_number": race_number,
                         "pool_type": key,
-                        "winning_combo": m.group(1),
+                        "winning_combo": combo,
                         "payout_tl": amt,
                     }
                 )

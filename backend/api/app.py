@@ -31,6 +31,7 @@ from backend.db.schema import db_session, init_db
 from backend.engine.agent_research import get_agent_reports
 from backend.engine.coupon_audit import analyze_historical_coupons
 from backend.engine.coupons import compute_shannon_entropy, generate_coupons_for_date
+from backend.engine.quality_gate import validate_card_integrity
 from backend.engine.learning import (
     get_learning_dashboard_data,
     mine_winning_horse_factors,
@@ -281,6 +282,19 @@ def create_app(db_path: Path | str | None = None) -> FastAPI:
             "races": races_out,
             "agent_reports": get_agent_reports(race_date, track_id=chosen_tid, db_path=active_db),
         }
+
+    @app.get("/api/program/quality")
+    def api_program_quality(
+        race_date: str | None = Query(default=None, alias="date"),
+        track_id: int | None = Query(default=None),
+    ) -> dict[str, Any]:
+        with db_session(active_db) as conn:
+            if not race_date:
+                row = conn.execute("SELECT MAX(race_date) AS d FROM races").fetchone()
+                race_date = row["d"] if row else None
+        if not race_date:
+            return {"passed": False, "warnings": ["Veritabanında kayıtlı yarış tarihi yok."]}
+        return validate_card_integrity(race_date, track_id=track_id, db_path=active_db)
 
     @app.get("/api/coupons")
     def api_coupons(

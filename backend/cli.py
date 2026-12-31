@@ -17,6 +17,7 @@ from backend.db.schema import db_session, init_db
 from backend.engine.agent_research import build_track_research_dossier, save_agent_report
 from backend.engine.coupon_audit import analyze_historical_coupons, write_coupon_retrospective_md
 from backend.engine.coupons import generate_coupons_for_date
+from backend.engine.deep_research import run_deep_web_research
 from backend.engine.learning import (
     discover_and_sync_learned_rules,
     mine_winning_horse_factors,
@@ -29,6 +30,7 @@ from backend.engine.prelock import (
     record_morning_draft_locks,
     run_prelock_refresh,
 )
+from backend.engine.quality_gate import validate_card_integrity
 from backend.exporter.static_site import export_static_site
 from backend.hybrid_sync import (
     hybrid_cloud_pull,
@@ -65,7 +67,9 @@ def _ensure_models_ready() -> None:
     if not load_champion_models():
         summary = get_db_summary()
         if summary["completed_races"] < 80:
-            seed_realistic_history(end_date=istanbul_now().date(), num_days=120, seed=42)
+            to_d = istanbul_now().date() - timedelta(days=1)
+            from_d = to_d - timedelta(days=120)
+            asyncio.run(run_resumable_backfill(from_date=from_d, to_date=to_d, max_days_per_run=120, ignore_cursor=True))
         retrain_and_gate()
 
 
@@ -101,14 +105,26 @@ def _run_daily_pipeline(target_d: str, *, send_telegram: bool = False, actor: st
             "telegram": {"sent": False, "reason": f"{target_d} bülteni henüz çekilemedi ({sync_info.get('status')})."},
         }
     effective_date = target_d
-    pred = predict_dates([effective_date])
+    # Run initial pure+AGF prediction so Deep Research dossier has model baseline, then merge web consensus
+    predict_dates([effective_date])
+    try:
+        dr_info = run_deep_web_research(effective_date, persist_reports=True, actor=actor)
+        web_adjs = dr_info.get("entry_log_odds") or {}
+    except Exception as exc:
+        dr_info = {"error": str(exc), "sources_count": 0}
+        web_adjs = {}
+    pred = predict_dates([effective_date], extra_entry_log_odds=web_adjs) if web_adjs else predict_dates([effective_date])
     coupons = generate_coupons_for_date(effective_date, lock_phase="MORNING_DRAFT")
+    quality = validate_card_integrity(effective_date)
     record_morning_draft_locks(effective_date)
     record_ledger(
         effective_date,
         "MORNING_DRAFT",
         actor=actor,
-        notes=f"{pred['races_scored']} koşu analiz edildi, {len(coupons)} 6'lı kupon üretildi (sync: {sync_info.get('status')}).",
+        notes=(
+            f"{pred['races_scored']} koşu analiz edildi, {len(coupons)} kupon üretildi "
+            f"(sync: {sync_info.get('status')}, web_sources: {dr_info.get('sources_count', 0)}, quality_pass: {quality['passed']})."
+        ),
     )
 
     tg = {"sent": False}
@@ -120,6 +136,8 @@ def _run_daily_pipeline(target_d: str, *, send_telegram: bool = False, actor: st
         "effective_date": effective_date,
         "actor": actor,
         "predictions": pred,
+        "deep_research": {k: v for k, v in dr_info.items() if k != "entry_log_odds"},
+        "quality_gate": quality,
         "coupons": coupons,
         "telegram": tg,
     }
@@ -235,6 +253,14 @@ def main(argv: list[str] | None = None) -> int:
     p_dos = sub.add_parser("dossier", help="Çoklu-ajan derin araştırma dosyası (DuckDB + Tempo + Edge) üret")
     p_dos.add_argument("--date", type=str, default=None)
     p_dos.add_argument("--track-id", type=int, default=None)
+
+    p_dr = sub.add_parser("deep-research", help="Çoklu kaynak internet Deep Research + meteoroloji + DuckDB raporu çalıştır")
+    p_dr.add_argument("--date", type=str, default=None)
+    p_dr.add_argument("--track-id", type=int, default=None)
+
+    p_qg = sub.add_parser("quality-check", help="Kupon ve kart veri bütünlüğü kapısını (6 kontrol) denetle")
+    p_qg.add_argument("--date", type=str, default=None)
+    p_qg.add_argument("--track-id", type=int, default=None)
 
     p_srep = sub.add_parser("save-report", help="Derin ajan analiz raporunu veritabanına kaydet")
     p_srep.add_argument("--date", type=str, required=True)
@@ -379,6 +405,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "dossier":
         d = args.date or _latest_date_in_db()
         _print_json(build_track_research_dossier(d, track_id=args.track_id))
+        return 0
+
+    if args.cmd == "deep-research":
+        d = args.date or _latest_date_in_db()
+        res = run_deep_web_research(d, track_id=args.track_id, persist_reports=True)
+        _print_json({k: v for k, v in res.items() if k != "entry_log_odds"} | {"adjusted_entries": len(res.get("entry_log_odds", {}))})
+        return 0
+
+    if args.cmd == "quality-check":
+        d = args.date or _latest_date_in_db()
+        _print_json(validate_card_integrity(d, track_id=args.track_id))
         return 0
 
     if args.cmd == "save-report":

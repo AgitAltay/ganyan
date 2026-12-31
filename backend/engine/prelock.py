@@ -20,7 +20,9 @@ from backend.config import DB_PATH, DEFAULT_COUPON_BUDGETS, DEFAULT_UNIT_COST_TL
 from backend.db.repository import utcnow_iso
 from backend.db.schema import db_session, init_db
 from backend.engine.coupons import generate_coupons_for_date
+from backend.engine.deep_research import run_deep_web_research
 from backend.engine.models import predict_dates
+from backend.engine.quality_gate import validate_card_integrity
 from backend.hybrid_sync import is_protected_by_local_agent, record_ledger
 from backend.notifier.telegram import format_prelock_alert, is_telegram_configured, send_telegram_message
 from backend.scraper.backfill import sync_single_day
@@ -358,8 +360,21 @@ def run_prelock_refresh(
         with db_session(target_db) as conn:
             deltas, smart_adjs = detect_track_deltas(conn, eff_date, tid)
 
-        # Re-run probabilities incorporating scratched runners, jockey/track updates, and smart-money drift
-        predict_dates([eff_date], db_path=target_db, only_track_id=tid, extra_entry_log_odds=smart_adjs)
+        # Merge multi-source public web Deep Research consensus with T-30m smart-money drift
+        try:
+            dr_res = run_deep_web_research(
+                eff_date, track_id=tid, db_path=target_db, persist_reports=True, actor=actor
+            )
+            web_adjs = dr_res.get("entry_log_odds") or {}
+        except Exception:
+            web_adjs = {}
+
+        merged_adjs: dict[int, float] = dict(smart_adjs)
+        for eid, adj in web_adjs.items():
+            merged_adjs[eid] = round(float(np.clip(merged_adjs.get(eid, 0.0) + float(adj), -0.20, 0.20)), 4)
+
+        # Re-run probabilities incorporating scratched runners, jockey/track updates, smart-money drift, and web consensus
+        predict_dates([eff_date], db_path=target_db, only_track_id=tid, extra_entry_log_odds=merged_adjs)
         generate_coupons_for_date(
             eff_date,
             track_id=tid,
@@ -368,6 +383,7 @@ def run_prelock_refresh(
             lock_phase="PRELOCK_T30",
             db_path=target_db,
         )
+        quality = validate_card_integrity(eff_date, track_id=tid, db_path=target_db)
 
         if deltas:
             md_lines = [
@@ -437,6 +453,7 @@ def run_prelock_refresh(
                 "sync_status": sync_status,
                 "changes_count": len(deltas),
                 "deltas": deltas,
+                "quality_gate": quality,
                 "telegram": tg_res,
             }
         )

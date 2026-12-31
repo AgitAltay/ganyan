@@ -516,3 +516,62 @@ def test_tjk_parser_ekuri_dual_agf_and_margin(tmp_path: Path):
     assert db_rows[3]["ekuri_group"] == "2"
     assert db_rows[3]["margin_str"] == "Baş"
     assert db_rows[4]["margin_str"] is None
+
+
+def test_tjk_official_cdn_csv_program_and_results_pairing():
+    from backend.scraper.tjk_cdn_csv import parse_tjk_program_csv, parse_tjk_results_csv
+
+    sample_prog_csv = """İzmir;(19. Yarış Günü);31/12/2026
+8. Kosu :   18.00;SATIŞ 2/DHÖW; 3 Yaşlı Araplar; 57.00kg; 1600m; Kum;;;;Rekor Derece :1.48.55
+İkramiye;;;;;Yetiştirici Primi;;;;
+1.)445.000 TL;2.)178.000 TL;3.)89.000 TL;4.)44.500 TL;5.)22.250 TL;
+At No;At İsmi;Yaş;Orijin(Baba);Orijin(Anne);Kilo;Jokey Adı;Sahip Adı;Antrenör Adı;St;AGF;H;Son 6 Yarış;KGS;s20;EnİyiDerece
+4;YANGIN YERİ KG;3y a  e;DEMİRTURBO;TANKERNECLA;57;Y.GÖKÇE AP;MEHMET AYDOĞAN;A.AYDOĞAN;1;%12.78(3)  %13.10(2);41;K2K1K6K4K4K5;14;16;1:54.10
+13;RÜZGAR TINAS KG K DB;3y k  e;MERTADAM;TİGİN;54 +1.70;A.MEH.ALTIN;YILDIRAY KURAK;O.AKTAŞ;2 - DS;%10.41(5)  %11.20(4);49;K4K1K4K7K6K0;13;16;1:53.91
+14;KÜÇÜK HASO KG DB SK (Koşmaz);3y k  e;AKARÇAY;HANIMZEYNO;54;Y.Ş.GÜMÜŞ AP;HÜSEYİN ÇELİK;EM.KESKİN;12;%0(16);41;K5K0K0S8K1K0;17;19;
+[(4)YANGIN YERİ,(13)RÜZGAR TINAS,] eküridir.
+"""
+
+    sample_res_csv = """İzmir;(19. Yarış Günü);31/12/2026
+8. Kosu :   18.00;SATIŞ 2/DHÖW; 3 Yaşlı Araplar; 57.00kg; 1600m; Kum;;;;Rekor Derece :1.48.55
+İkramiye;;;;;Yetiştirici Primi;;;;
+1.)445.000 TL;2.)178.000 TL;3.)89.000 TL;4.)44.500 TL;5.)22.250 TL;
+At No;At İsmi;Yaş;Orijin(Baba);Orijin(Anne);Kilo;Jokey Adı;Sahip Adı;Antrenör Adı;St;AGF;H;Derece;Ganyan;Fark
+1;RÜZGAR TINAS KG K DB;3y k  e;MERTADAM;TİGİN;54 +1.70;A.MEH.ALTIN;YILDIRAY KURAK;O.AKTAŞ;2;%10.41(5);49;1:53.76;5,00;2 Boy
+2;YANGIN YERİ KG;3y a  e;DEMİRTURBO;TANKERNECLA;57;Y.GÖKÇE AP;MEHMET AYDOĞAN;A.AYDOĞAN;1;%12.78(3);41;1:54.08;6,10;Baş
+3;KÜÇÜK HASO KG DB SK (Koşmaz);3y k  e;AKARÇAY;HANIMZEYNO;54;Y.Ş.GÜMÜŞ AP;HÜSEYİN ÇELİK;EM.KESKİN;12;%0(16);41;Koşmaz;;
+GANYAN(13) :5,00 TL, 2. 6'LI GANYAN(8/4/1/1/6/13) :198.642,37 TL, İKİLİ(4/13) :19,60 TL, PLASE(13) :1,95 TL
+"""
+
+    prog_cards = parse_tjk_program_csv(sample_prog_csv, race_date="2026-12-31", sehir_id=2)
+    assert len(prog_cards) == 1
+    pc = prog_cards[0]
+    assert pc["distance_m"] == 1600
+    assert pc["first_prize_tl"] == 445000.0
+    assert pc["breed"] == "ARAP"
+    p_by_no = {e["program_no"]: e for e in pc["entries"]}
+    assert p_by_no[13]["horse_name"] == "RÜZGAR TINAS"
+    assert p_by_no[13]["weight_kg"] == 55.7
+    assert p_by_no[13]["start_gate"] == 2
+    assert p_by_no[13]["agf_pct_1"] == 10.41 and p_by_no[13]["agf_pct_2"] == 11.2
+    assert p_by_no[13]["ekuri_group"] == "1"
+    assert p_by_no[4]["ekuri_group"] == "1"
+    assert p_by_no[4]["is_apprentice"] is True and p_by_no[4]["jockey_name"] == "Y.GÖKÇE"
+    assert p_by_no[14]["scratched"] is True
+
+    res_cards = parse_tjk_results_csv(sample_res_csv, race_date="2026-12-31", sehir_id=2, program_cards=prog_cards)
+    assert len(res_cards) == 1
+    rc = res_cards[0]
+    r_by_no = {e["program_no"]: e for e in rc["entries"]}
+    assert r_by_no[13]["finish_position"] == 1
+    assert r_by_no[13]["finish_time_sec"] == 113.76
+    assert r_by_no[13]["closing_ganyan"] == 5.0
+    assert r_by_no[13]["margin_str"] == "2 Boy"
+    assert r_by_no[13]["plase_payout_tl"] == 1.95
+    assert r_by_no[13]["kgs"] == 13
+    assert r_by_no[4]["finish_position"] == 2
+    assert r_by_no[14]["scratched"] is True and r_by_no[14]["finish_position"] is None
+
+    six2 = [p for p in rc["payouts"] if p["pool_type"] == "6li_2"]
+    assert len(six2) == 1 and six2[0]["payout_tl"] == 198642.37
+

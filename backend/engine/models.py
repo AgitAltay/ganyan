@@ -585,12 +585,16 @@ def predict_dates(
                 dtype=np.float64,
             )
             if p_agf_vec is not None:
-                is_cold_live = all(
-                    r.features[_FEAT_IDX["jockey_horse_starts"]] == 0.0
-                    and r.features[_FEAT_IDX["races_last_30d"]] == 0.0
-                    and r.features[_FEAT_IDX["speed_trend3"]] == 0.0
+                hist_known = sum(
+                    1
                     for r in active
+                    if (
+                        r.features[_FEAT_IDX["jockey_horse_starts"]] > 0.0
+                        or r.features[_FEAT_IDX["races_last_30d"]] > 0.0
+                        or r.features[_FEAT_IDX["speed_trend3"]] != 0.0
+                    )
                 )
+                is_cold_live = (hist_known / max(1, len(active))) < 0.35
                 eff_alpha = min(alpha, 0.62) if is_cold_live else alpha
                 eff_beta = max(beta, 0.58) if is_cold_live else beta
                 logits = (

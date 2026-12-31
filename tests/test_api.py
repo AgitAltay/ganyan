@@ -157,3 +157,42 @@ def test_local_gate_closed_during_tjk_cooldown(tmp_path: Path):
     assert decision["open"] is False
     assert decision["reason"] == "TJK_COOLDOWN_ACTIVE"
 
+
+def test_quality_gate_and_deep_research_scoring(tmp_path: Path):
+    from backend.engine.deep_research import score_runners_from_snippets
+    from backend.engine.quality_gate import validate_card_integrity
+
+    runners = [
+        {"entry_id": 101, "race_number": 4, "program_no": 4, "horse_name": "AFŞARBEY", "scratched": 0},
+        {"entry_id": 102, "race_number": 9, "program_no": 16, "horse_name": "KADİFE KIZ", "scratched": 0},
+        {"entry_id": 103, "race_number": 5, "program_no": 1, "horse_name": "DEEP IRON", "scratched": 0},
+    ]
+    snippets = [
+        {
+            "source": "TestPress",
+            "title": "Antalya Tahmin",
+            "link": "https://example.com/1",
+            "snippet": "4. Kosuda AFSARBEY banko adayidir, son idman galop derecesi piril piril. 9. Kosuda KADIFE KIZ idman pistinde cok diri gorundu. DEEP IRON agir kilo ve uzun ara riski tasiyor.",
+        }
+    ]
+    adjs, highlights = score_runners_from_snippets(runners, snippets)
+    assert adjs[101] > 0.0 and adjs[101] <= 0.14
+    assert adjs[102] > 0.0 and adjs[102] <= 0.14
+    assert -0.14 <= adjs.get(103, 0.0) <= 0.14
+    assert len(highlights) == 3
+
+    # Verify /api/program/quality endpoint structure on empty DB
+    db_file = tmp_path / "qg_empty.sqlite"
+    from backend.db.schema import init_db
+
+    init_db(db_file)
+    app = create_app(db_path=db_file)
+    client = TestClient(app)
+    r_q = client.get("/api/program/quality")
+    assert r_q.status_code == 200
+    assert r_q.json()["passed"] is False
+    qg = validate_card_integrity("2026-12-31", db_path=db_file)
+    assert qg["passed"] is False
+    assert qg["checks"]["zero_synthetic"] is True
+
+

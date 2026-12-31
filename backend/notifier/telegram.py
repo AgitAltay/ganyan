@@ -12,6 +12,7 @@ import httpx
 
 from backend.config import BASE_DIR, DB_PATH
 from backend.db.schema import db_session
+from backend.engine.quality_gate import validate_card_integrity
 
 
 def _load_dotenv_if_present() -> None:
@@ -143,6 +144,19 @@ def format_morning_digest(
                     )
             lines.append("")
 
+    try:
+        qg = validate_card_integrity(race_date, db_path=db_path or DB_PATH)
+        cov = qg.get("coverage") or {}
+        gate_icon = "✅" if qg.get("passed") else "⚠️"
+        lines.append(
+            f"{gate_icon} <b>Veri Kalite Kapısı:</b> Gerçek Kariyer At %{cov.get('horse_history_match_pct', 0):.0f} · "
+            f"Jokey %{cov.get('jockey_history_match_pct', 0):.0f} · "
+            f"Hava: {'Var' if qg.get('checks', {}).get('weather_enriched') else 'Yok'} · "
+            f"Web Analiz: {'Var' if qg.get('checks', {}).get('deep_research_present') else 'Yok'}"
+        )
+    except Exception:
+        pass
+
     if url:
         lines.append(f"📱 Mobil Analiz & Kupon Paneli: {_esc(url)}")
     return "\n".join(lines).strip()
@@ -212,6 +226,19 @@ def format_prelock_alert(
         elif tier == "VALUE_IKILI" and legs:
             top = ", ".join(f"{p['race_number']}.K ({_esc(p['combo'])})" for p in legs[:2])
             lines.append(f"💎 <b>Value İkili:</b> {top}")
+
+    try:
+        qg = validate_card_integrity(race_date, track_id=track_id, db_path=db_path or DB_PATH)
+        cov = qg.get("coverage") or {}
+        gate_icon = "✅" if qg.get("passed") else "⚠️"
+        lines.append(
+            f"{gate_icon} <b>Veri & Deep Research Kapısı:</b> Gerçek Geçmiş At %{cov.get('horse_history_match_pct', 0):.0f} · "
+            f"Jokey %{cov.get('jockey_history_match_pct', 0):.0f} · "
+            f"Hava: {'Aktif' if qg.get('checks', {}).get('weather_enriched') else 'Yok'} · "
+            f"Web Analiz: {'Aktif' if qg.get('checks', {}).get('deep_research_present') else 'Yok'}"
+        )
+    except Exception:
+        pass
 
     if url:
         lines.append("")
